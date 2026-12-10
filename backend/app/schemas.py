@@ -128,3 +128,69 @@ class MatchmakingResponse(BaseModel):
     manglik_analysis: Dict[str, Any]
     bride_summary: Dict[str, Any]
     groom_summary: Dict[str, Any]
+
+
+class ChatTurn(BaseModel):
+    """Single historical turn in a conversation."""
+
+    role: Literal["user", "assistant", "model"] = Field(
+        ..., description="Speaker role ('user' or 'assistant'/'model')."
+    )
+    content: str = Field(..., min_length=1, description="Message text.")
+
+
+class ChatRequest(BaseModel):
+    """Request payload for /api/chat."""
+
+    user_id: str = Field(..., min_length=1, description="Unique user identifier for chart caching.")
+    birth_details: Optional[BirthDetails] = Field(
+        default=None,
+        description="Birth details. Required on first request for a user_id; optional on follow-up turns.",
+    )
+    message: str = Field(..., min_length=1, description="User's question or message.")
+    chat_history: Optional[List[ChatTurn]] = Field(
+        default=None,
+        description="Optional prior conversation turns.",
+    )
+    stream: bool = Field(
+        default=True,
+        description="Stream response via Server-Sent Events (default True). Set False for a single JSON response.",
+    )
+
+
+class ChatResponse(BaseModel):
+    """JSON response when /api/chat is called with stream=False."""
+
+    user_id: str
+    reply: str
+    model: str
+    chart_loaded_from_cache: bool
+    astrological_summary: Dict[str, Any]
+
+
+class DailyInsightRequest(BaseModel):
+    """Request payload for /api/daily-insight."""
+
+    birth_details: BirthDetails
+    date: Optional[datetime.date] = Field(
+        default=None,
+        description="Optional target date (YYYY-MM-DD). Defaults to today in the user's timezone.",
+    )
+    language: str = Field(
+        default="English",
+        description="Preferred output language (e.g., 'English', 'Hindi', 'Hinglish').",
+    )
+
+
+class DailyInsightResponse(BaseModel):
+    """Response payload for /api/daily-insight."""
+
+    date: str
+    moon_sign: str
+    moon_nakshatra: str
+    panchang_summary: Dict[str, str]
+    horoscope: str
+    lucky_colour: str
+    lucky_number: int
+    practical_tip: str
+    model: str
