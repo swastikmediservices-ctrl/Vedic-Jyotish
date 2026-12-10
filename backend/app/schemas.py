@@ -1,0 +1,130 @@
+"""Pydantic request and response schemas for the Vedic Astrology API."""
+
+from __future__ import annotations
+
+import datetime
+from typing import Any, Dict, List, Literal, Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from pydantic import BaseModel, Field, field_validator
+
+
+class BirthDetails(BaseModel):
+    """Birth date, time, and geographic coordinates."""
+
+    date_of_birth: datetime.date = Field(..., description="Date of birth in YYYY-MM-DD format")
+    time_of_birth: datetime.time = Field(
+        ..., description="Local time of birth in HH:MM or HH:MM:SS format"
+    )
+    latitude: float = Field(..., ge=-90.0, le=90.0, description="Latitude in decimal degrees")
+    longitude: float = Field(
+        ..., ge=-180.0, le=180.0, description="Longitude in decimal degrees"
+    )
+    timezone: Optional[str] = Field(
+        default=None,
+        description="Optional IANA timezone name (e.g. 'Asia/Kolkata'). Overrides timezone_offset.",
+    )
+    timezone_offset: Optional[float] = Field(
+        default=None,
+        ge=-12.0,
+        le=14.0,
+        description="Optional UTC offset in hours (e.g. 5.5 for IST). Defaults to 0.0 (UTC) if timezone is omitted.",
+    )
+
+    @field_validator("timezone")
+    @classmethod
+    def validate_timezone(cls, value: Optional[str]) -> Optional[str]:
+        if value is not None:
+            try:
+                ZoneInfo(value)
+            except ZoneInfoNotFoundError as exc:
+                raise ValueError(f"Unknown IANA timezone: '{value}'") from exc
+        return value
+
+
+class KundliRequest(BirthDetails):
+    """Request payload for /api/kundli."""
+
+    house_system: Literal["whole_sign", "equal", "placidus", "sripati"] = Field(
+        default="whole_sign",
+        description="House division system (default 'whole_sign' for standard Parashari Rashi chart).",
+    )
+    use_true_node: bool = Field(
+        default=False,
+        description="Use True Lunar Node instead of Mean Lunar Node for Rahu/Ketu.",
+    )
+    reference_datetime: Optional[datetime.datetime] = Field(
+        default=None,
+        description="Optional reference datetime for determining active Mahadasha/Antardasha.",
+    )
+
+
+class PanchangRequest(BaseModel):
+    """Request payload for /api/panchang."""
+
+    date: datetime.date = Field(..., description="Target calendar date in YYYY-MM-DD format")
+    time: Optional[datetime.time] = Field(
+        default=None,
+        description="Optional local time (HH:MM:SS). Defaults to local Sunrise if omitted.",
+    )
+    latitude: float = Field(..., ge=-90.0, le=90.0, description="Latitude in decimal degrees")
+    longitude: float = Field(
+        ..., ge=-180.0, le=180.0, description="Longitude in decimal degrees"
+    )
+    timezone: Optional[str] = Field(
+        default=None,
+        description="Optional IANA timezone name (e.g. 'Asia/Kolkata').",
+    )
+    timezone_offset: Optional[float] = Field(
+        default=None,
+        ge=-12.0,
+        le=14.0,
+        description="Optional UTC offset in hours (e.g. 5.5 for IST). Defaults to 0.0 (UTC).",
+    )
+
+    @field_validator("timezone")
+    @classmethod
+    def validate_timezone(cls, value: Optional[str]) -> Optional[str]:
+        if value is not None:
+            try:
+                ZoneInfo(value)
+            except ZoneInfoNotFoundError as exc:
+                raise ValueError(f"Unknown IANA timezone: '{value}'") from exc
+        return value
+
+
+class MatchmakingRequest(BaseModel):
+    """Request payload for /api/matchmaking (Ashtakoota Gun Milan)."""
+
+    bride: BirthDetails
+    groom: BirthDetails
+
+
+class KundliResponse(BaseModel):
+    metadata: Dict[str, Any]
+    lagna: Dict[str, Any]
+    houses: List[Dict[str, Any]]
+    planets: List[Dict[str, Any]]
+    vimshottari_dasha: Dict[str, Any]
+
+
+class PanchangResponse(BaseModel):
+    metadata: Dict[str, Any]
+    vara: Dict[str, str]
+    tithi: Dict[str, Any]
+    nakshatra: Dict[str, Any]
+    yoga: Dict[str, Any]
+    karana: Dict[str, Any]
+
+
+class MatchmakingResponse(BaseModel):
+    total_points: float
+    max_points: float
+    percentage: float
+    is_recommended: bool
+    verdict: str
+    kootas: List[Dict[str, Any]]
+    doshas: List[str]
+    manglik_analysis: Dict[str, Any]
+    bride_summary: Dict[str, Any]
+    groom_summary: Dict[str, Any]
