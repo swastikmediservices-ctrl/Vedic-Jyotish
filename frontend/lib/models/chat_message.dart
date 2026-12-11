@@ -1,3 +1,5 @@
+import 'voice_chat_model.dart';
+
 /// Chat messages, SSE streaming events, and saved Vedic remedies.
 class RemedyItem {
   const RemedyItem({
@@ -41,7 +43,12 @@ class ChatMessageModel {
     required this.role,
     required this.content,
     this.isStreaming = false,
+    this.isVoice = false,
+    this.detectedLanguage,
     this.savedRemedies = const [],
+    this.audioBase64,
+    this.audioMimeType,
+    this.visemes = const [],
     this.createdAt,
   });
 
@@ -49,22 +56,38 @@ class ChatMessageModel {
   final String role; // 'user' or 'assistant'
   final String content;
   final bool isStreaming;
+  final bool isVoice;
+  final String? detectedLanguage;
   final List<RemedyItem> savedRemedies;
+  final String? audioBase64;
+  final String? audioMimeType;
+  final List<VisemeCue> visemes;
   final String? createdAt;
 
   bool get isUser => role == 'user';
+  bool get hasAudio => audioBase64 != null && audioBase64!.isNotEmpty;
 
   ChatMessageModel copyWith({
     String? content,
     bool? isStreaming,
+    bool? isVoice,
+    String? detectedLanguage,
     List<RemedyItem>? savedRemedies,
+    String? audioBase64,
+    String? audioMimeType,
+    List<VisemeCue>? visemes,
   }) {
     return ChatMessageModel(
       id: id,
       role: role,
       content: content ?? this.content,
       isStreaming: isStreaming ?? this.isStreaming,
+      isVoice: isVoice ?? this.isVoice,
+      detectedLanguage: detectedLanguage ?? this.detectedLanguage,
       savedRemedies: savedRemedies ?? this.savedRemedies,
+      audioBase64: audioBase64 ?? this.audioBase64,
+      audioMimeType: audioMimeType ?? this.audioMimeType,
+      visemes: visemes ?? this.visemes,
       createdAt: createdAt,
     );
   }

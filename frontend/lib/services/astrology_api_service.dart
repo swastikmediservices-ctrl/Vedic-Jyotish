@@ -1,3 +1,6 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
 import 'package:dio/dio.dart';
 
 import '../core/network/sse_client.dart';
@@ -6,6 +9,7 @@ import '../models/daily_insight_model.dart';
 import '../models/kundli_model.dart';
 import '../models/panchang_model.dart';
 import '../models/user_profile.dart';
+import '../models/voice_chat_model.dart';
 
 /// Client for all FastAPI Vedic Astrology backend endpoints.
 class AstrologyApiService {
@@ -78,6 +82,9 @@ class AstrologyApiService {
     required String userId,
     required String message,
     BirthDetails? birthDetails,
+    String inputLanguage = 'auto',
+    String outputLanguage = 'auto',
+    bool includeTts = false,
     CancelToken? cancelToken,
   }) {
     return postSseStream(
@@ -88,9 +95,45 @@ class AstrologyApiService {
         'user_id': userId,
         if (birthDetails != null) 'birth_details': birthDetails.toApiJson(),
         'message': message,
+        'input_language': inputLanguage,
+        'output_language': outputLanguage,
+        'include_tts': includeTts,
         'stream': true,
       },
     );
+  }
+
+  Future<VoiceChatResult> sendVoiceChat({
+    required String userId,
+    required String inputLanguage,
+    required String outputLanguage,
+    Uint8List? audioBytes,
+    String audioMimeType = 'audio/mp4',
+    String filename = 'voice_query.m4a',
+    String? message,
+    BirthDetails? birthDetails,
+    bool includeTts = true,
+  }) async {
+    final formMap = <String, dynamic>{
+      'user_id': userId,
+      'input_language': inputLanguage,
+      'output_language': outputLanguage,
+      'include_tts': includeTts.toString(),
+      if (birthDetails != null) 'birth_details_json': jsonEncode(birthDetails.toApiJson()),
+      if (message != null && message.isNotEmpty) 'message': message,
+      if (audioBytes != null && audioBytes.isNotEmpty)
+        'audio_file': MultipartFile.fromBytes(
+          audioBytes,
+          filename: filename,
+          contentType: DioMediaType.parse(audioMimeType),
+        ),
+    };
+
+    final response = await _dio.post<Map<String, dynamic>>(
+      '/api/voice-chat',
+      data: FormData.fromMap(formMap),
+    );
+    return VoiceChatResult.fromJson(response.data ?? const {});
   }
 
   Future<List<RemedyItem>> fetchRemedies() async {

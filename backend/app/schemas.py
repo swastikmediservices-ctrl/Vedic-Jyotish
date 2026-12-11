@@ -159,10 +159,30 @@ class ChatRequest(BaseModel):
         default=None,
         description="Optional fallback conversation turns when DB history is empty.",
     )
+    input_language: str = Field(
+        default="auto",
+        description="Input language hint or BCP-47 locale (e.g. 'auto', 'hi-IN', 'en-US', 'ja-JP').",
+    )
+    output_language: str = Field(
+        default="auto",
+        description="Requested output language/locale (e.g. 'auto', 'en-US', 'hi-IN', 'ja-JP', 'es-ES').",
+    )
+    include_tts: bool = Field(
+        default=False,
+        description="If true, synthesize speech audio + visemes for the AI reply.",
+    )
     stream: bool = Field(
         default=True,
         description="Stream response via Server-Sent Events (default True). Set False for a single JSON response.",
     )
+
+
+class VisemeCueResponse(BaseModel):
+    """Single timestamped mouth-shape cue for avatar lip-sync."""
+
+    offset_ms: int
+    viseme_id: int
+    mouth_shape: str
 
 
 class RemedyItemResponse(BaseModel):
@@ -196,10 +216,37 @@ class ChatResponse(BaseModel):
     user_id: str
     reply: str
     model: str
+    input_language: str = "auto"
+    output_language: str = "auto"
     chart_loaded_from_cache: bool
     history_messages_loaded: int = 0
     saved_remedies: List[RemedyItemResponse] = Field(default_factory=list)
     astrological_summary: Dict[str, Any]
+    audio_base64: Optional[str] = None
+    audio_mime_type: Optional[str] = None
+    visemes: List[VisemeCueResponse] = Field(default_factory=list)
+    tts_provider: Optional[str] = None
+    tts_available: bool = False
+
+
+class VoiceChatResponse(BaseModel):
+    """Response payload for /api/voice-chat."""
+
+    user_id: str
+    user_transcript: str
+    detected_input_language: str
+    output_language: str
+    reply: str
+    model: str
+    chart_loaded_from_cache: bool
+    history_messages_loaded: int = 0
+    saved_remedies: List[RemedyItemResponse] = Field(default_factory=list)
+    astrological_summary: Dict[str, Any]
+    audio_base64: Optional[str] = None
+    audio_mime_type: Optional[str] = None
+    visemes: List[VisemeCueResponse] = Field(default_factory=list)
+    tts_provider: str = "none"
+    tts_available: bool = False
 
 
 class DailyInsightRequest(BaseModel):

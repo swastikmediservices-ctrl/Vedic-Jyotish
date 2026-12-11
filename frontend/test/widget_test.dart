@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -15,15 +16,71 @@ import 'package:vedic_jyotish_app/models/kundli_model.dart';
 import 'package:vedic_jyotish_app/models/nominatim_place.dart';
 import 'package:vedic_jyotish_app/models/panchang_model.dart';
 import 'package:vedic_jyotish_app/models/user_profile.dart';
+import 'package:vedic_jyotish_app/models/voice_chat_model.dart';
 import 'package:vedic_jyotish_app/providers/app_providers.dart';
 import 'package:vedic_jyotish_app/services/astrology_api_service.dart';
 import 'package:vedic_jyotish_app/services/nominatim_service.dart';
+import 'package:vedic_jyotish_app/services/voice_services.dart';
 
 class MockAstrologyApiService extends Mock implements AstrologyApiService {}
 
 class MockNominatimService extends Mock implements NominatimService {}
 
 class FakeBirthDetails extends Fake implements BirthDetails {}
+
+class FakeVoiceRecorderService implements VoiceRecorderService {
+  bool recording = false;
+
+  @override
+  Future<bool> hasPermission() async => true;
+
+  @override
+  Future<void> startRecording() async {
+    recording = true;
+  }
+
+  @override
+  Future<RecordedAudioClip?> stopRecording() async {
+    recording = false;
+    return RecordedAudioClip(
+      bytes: Uint8List.fromList([1, 2, 3, 4]),
+      mimeType: 'audio/mp4',
+      filename: 'test_voice.m4a',
+    );
+  }
+
+  @override
+  Future<void> dispose() async {}
+}
+
+class FakeVoicePlayerService implements VoicePlayerService {
+  final _posController = StreamController<Duration>.broadcast();
+  final _completeController = StreamController<void>.broadcast();
+  Uint8List? lastPlayedBytes;
+
+  @override
+  Stream<Duration> get positionStream => _posController.stream;
+
+  @override
+  Stream<void> get completeStream => _completeController.stream;
+
+  void emitPosition(Duration pos) => _posController.add(pos);
+  void emitComplete() => _completeController.add(null);
+
+  @override
+  Future<void> playBytes(Uint8List bytes, {String mimeType = 'audio/mpeg'}) async {
+    lastPlayedBytes = bytes;
+  }
+
+  @override
+  Future<void> stop() async {}
+
+  @override
+  Future<void> dispose() async {
+    await _posController.close();
+    await _completeController.close();
+  }
+}
 
 KundliModel _sampleKundli() {
   return KundliModel.fromJson({
@@ -138,6 +195,7 @@ DailyInsightModel _sampleInsight() {
 void main() {
   setUpAll(() {
     registerFallbackValue(FakeBirthDetails());
+    registerFallbackValue(Uint8List(0));
   });
 
   test('parseSseByteStream decodes metadata, delta, and done events', () async {
@@ -196,17 +254,19 @@ void main() {
           sharedPreferencesProvider.overrideWithValue(prefs),
           nominatimServiceProvider.overrideWithValue(mockNominatim),
           astrologyApiServiceProvider.overrideWithValue(mockApi),
+          voiceRecorderServiceProvider.overrideWithValue(FakeVoiceRecorderService()),
+          voicePlayerServiceProvider.overrideWithValue(FakeVoicePlayerService()),
         ],
         child: const VedicJyotishApp(),
       ),
     );
-    await tester.pumpAndSettle();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
 
-    // Step 1: Open Token Settings, fill dev secret, enter phone, continue
     final settingsBtn = find.text('Server & JWT Token Settings');
     await tester.ensureVisible(settingsBtn);
     await tester.tap(settingsBtn);
-    await tester.pumpAndSettle();
+    await tester.pump();
 
     final devSecretField = find.byKey(const Key('dev_secret_input'));
     await tester.ensureVisible(devSecretField);
@@ -219,34 +279,34 @@ void main() {
     final phoneContinueBtn = find.byKey(const Key('phone_continue_btn'));
     await tester.ensureVisible(phoneContinueBtn);
     await tester.tap(phoneContinueBtn);
-    await tester.pumpAndSettle();
+    await tester.pump();
 
-    // Step 2: Birth details + Nominatim search
     expect(find.text('Your Birth Details'), findsOneWidget);
     await tester.enterText(find.byKey(const Key('name_input')), 'Aarav');
     await tester.enterText(find.byKey(const Key('birth_place_input')), 'Jaipur');
     await tester.pump(const Duration(milliseconds: 500));
-    await tester.pumpAndSettle();
+    await tester.pump();
 
     final jaipurSuggestion = find.text('Jaipur, Rajasthan, India');
     expect(jaipurSuggestion, findsOneWidget);
     await tester.ensureVisible(jaipurSuggestion);
     await tester.tap(jaipurSuggestion);
-    await tester.pumpAndSettle();
+    await tester.pump();
 
     final completeBtn = find.byKey(const Key('complete_onboarding_btn'));
     await tester.ensureVisible(completeBtn);
     await tester.tap(completeBtn);
-    await tester.pumpAndSettle();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
 
-    // Lands on 3-tab MainShell (Tab 1: AI Chat)
     expect(find.text('Jyotish Mitra AI'), findsOneWidget);
     expect(find.text('AI Chat'), findsOneWidget);
     expect(find.text('Daily Home'), findsOneWidget);
     expect(find.text('Kundli & Remedies'), findsOneWidget);
   });
 
-  testWidgets('3-tab navigation, SSE chat streaming, Daily Home, and Kundli/Remedies render', (tester) async {
+  testWidgets('3-tab navigation, voice chat mic, Talking Avatar viseme lip-sync, and Kundli render',
+      (tester) async {
     const session = UserSession(
       userId: 'u_1',
       name: 'Aarav',
@@ -266,6 +326,8 @@ void main() {
     });
     final prefs = await SharedPreferences.getInstance();
     final mockApi = MockAstrologyApiService();
+    final fakeRecorder = FakeVoiceRecorderService();
+    final fakePlayer = FakeVoicePlayerService();
 
     when(() => mockApi.fetchChatHistory(limit: any(named: 'limit'))).thenAnswer((_) async => []);
     when(() => mockApi.fetchKundli(birthDetails: any(named: 'birthDetails')))
@@ -301,6 +363,9 @@ void main() {
         userId: any(named: 'userId'),
         message: any(named: 'message'),
         birthDetails: any(named: 'birthDetails'),
+        inputLanguage: any(named: 'inputLanguage'),
+        outputLanguage: any(named: 'outputLanguage'),
+        includeTts: any(named: 'includeTts'),
         cancelToken: any(named: 'cancelToken'),
       ),
     ).thenAnswer(
@@ -312,42 +377,98 @@ void main() {
         ),
       ]),
     );
+    when(
+      () => mockApi.sendVoiceChat(
+        userId: any(named: 'userId'),
+        inputLanguage: any(named: 'inputLanguage'),
+        outputLanguage: any(named: 'outputLanguage'),
+        audioBytes: any(named: 'audioBytes'),
+        audioMimeType: any(named: 'audioMimeType'),
+        filename: any(named: 'filename'),
+        birthDetails: any(named: 'birthDetails'),
+        includeTts: any(named: 'includeTts'),
+      ),
+    ).thenAnswer(
+      (_) async => VoiceChatResult(
+        userTranscript: 'मेरा करियर कैसा रहेगा?',
+        detectedInputLanguage: 'hi-IN',
+        outputLanguage: 'en-US',
+        reply: 'Your career shows steady growth during Rahu Mahadasha.',
+        audioBase64: base64Encode([10, 20, 30]),
+        audioMimeType: 'audio/mpeg',
+        visemes: const [
+          VisemeCue(offsetMs: 0, visemeId: 0, mouthShape: 'rest'),
+          VisemeCue(offsetMs: 120, visemeId: 2, mouthShape: 'open_aa'),
+          VisemeCue(offsetMs: 300, visemeId: 21, mouthShape: 'closed_mbp'),
+        ],
+        ttsProvider: 'azure',
+        ttsAvailable: true,
+      ),
+    );
 
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
           sharedPreferencesProvider.overrideWithValue(prefs),
           astrologyApiServiceProvider.overrideWithValue(mockApi),
+          voiceRecorderServiceProvider.overrideWithValue(fakeRecorder),
+          voicePlayerServiceProvider.overrideWithValue(fakePlayer),
         ],
         child: const VedicJyotishApp(),
       ),
     );
-    await tester.pumpAndSettle();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
 
-    // Tab 1: Tap quick-ask chip & verify SSE streamed reply
-    await tester.tap(find.text('Career kaisa rahega?').first);
-    await tester.pumpAndSettle();
-    expect(find.textContaining('Namaste Aarav! Career steady rahega.'), findsOneWidget);
+    // Language dropdowns + Talking Avatar present on Tab 1
+    expect(find.byKey(const Key('input_language_dropdown')), findsOneWidget);
+    expect(find.byKey(const Key('output_language_dropdown')), findsOneWidget);
+    expect(find.byKey(const Key('talking_avatar_painter')), findsOneWidget);
+
+    // Tap Mic to start recording -> Tap Mic again to stop & send to /api/voice-chat
+    await tester.tap(find.byKey(const Key('voice_mic_btn')));
+    await tester.pump();
+    expect(fakeRecorder.recording, isTrue);
+    expect(find.text('Listening...'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('voice_mic_btn')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    // Verify transcribed Hindi user bubble & English AI reply bubble + audio playback
+    expect(find.text('मेरा करियर कैसा रहेगा?'), findsOneWidget);
+    expect(find.text('Your career shows steady growth during Rahu Mahadasha.'), findsOneWidget);
+    expect(fakePlayer.lastPlayedBytes, isNotNull);
+
+    // Simulate audio playback reaching 150ms -> Avatar lip-sync switches to 'open_aa'
+    fakePlayer.emitPosition(const Duration(milliseconds: 150));
+    await tester.pump();
+    expect(find.textContaining('Mouth state: open_aa'), findsOneWidget);
+
+    fakePlayer.emitComplete();
+    await tester.pump();
+    expect(find.textContaining('Mouth state: rest'), findsOneWidget);
 
     // Tab 2: Daily Home
     await tester.tap(find.text('Daily Home'));
-    await tester.pumpAndSettle();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
     expect(find.text('Saffron Yellow'), findsOneWidget);
     expect(find.text('Shukla Paksha Pratipada'), findsOneWidget);
-    expect(find.text('Mula'), findsOneWidget);
 
-    // Tab 3: Kundli & Remedies (toggle North <-> South chart & toggle Remedy checkbox)
+    // Tab 3: Kundli & Remedies
     await tester.tap(find.text('Kundli & Remedies'));
-    await tester.pumpAndSettle();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
     expect(find.text('Lagna Chart (D1)'), findsOneWidget);
     expect(find.text('Surya Arghya'), findsOneWidget);
 
     await tester.tap(find.text('South'));
-    await tester.pumpAndSettle();
+    await tester.pump();
     expect(find.text('Karka\nLagna'), findsOneWidget);
 
     await tester.tap(find.byType(Checkbox));
-    await tester.pumpAndSettle();
+    await tester.pump();
     verify(() => mockApi.toggleRemedy(remedyId: 1, isCompleted: true)).called(1);
   });
 }

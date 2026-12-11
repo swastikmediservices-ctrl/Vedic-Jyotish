@@ -13,7 +13,9 @@ Vedic Astrology (Jyotish) backend powered by **FastAPI**, **`pyswisseph`** (Lahi
   - **Ashtakoota Gun Milan** (36 points) + **Manglik (Kuja Dosha)** analysis.
 - **`/api/chat`** (`POST`, SSE streaming & JSON) & **`/api/chat/history`** (`GET`):
   - AI Vedic Astrologer chat powered by **Google Gemini (`google-genai`)**.
-  - Automatically loads the last **10 messages** from `chat_messages`, saves new user & AI messages, injects cached Kundli + today's Panchang JSON, mirrors Hindi/Hinglish/English, and extracts/saves Vedic remedies into `remedies`.
+  - Supports independent `input_language` and `output_language` (acting as both astrologer and translator), optional TTS + visemes (`include_tts`), loads the last **10 messages** from `chat_messages`, saves new user & AI messages, and extracts/saves Vedic remedies into `remedies`.
+- **`/api/voice-chat`** (`POST`, `multipart/form-data`):
+  - Accepts `audio_file` (or text `message`), `input_language` (or `"auto"`), `output_language`, and `user_id`. Transcribes multilingual speech via Gemini multimodal audio, analyzes cached Kundli + Panchang, translates/replies strictly in `output_language`, and synthesizes speech + timestamped lip-sync visemes via **Azure Neural TTS** (or **ElevenLabs Multilingual v2**).
 - **`/api/remedies`** (`GET`) & **`/api/remedies/{remedy_id}`** (`PATCH`):
   - View and track completion status of AI-suggested Vedic remedies.
 - **`/api/daily-insight`** (`POST`):

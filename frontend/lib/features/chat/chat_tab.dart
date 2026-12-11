@@ -1,11 +1,14 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../core/theme/app_theme.dart';
-import '../../models/chat_message.dart';
-import '../../providers/app_providers.dart';
+import '../../../core/theme/app_theme.dart';
+import '../../../models/chat_message.dart';
+import '../../../models/voice_chat_model.dart';
+import '../../../providers/app_providers.dart';
+import 'widgets/talking_avatar.dart';
 
-/// Tab 1: Reva-inspired ChatGPT/WhatsApp-style streaming AI Vedic Astrologer chat.
+/// Tab 1: Reva-inspired streaming AI Vedic Astrologer chat with multilingual
+/// Input/Output selectors, Mic voice chat, and a Talking Lip-Syncing Avatar.
 class ChatTab extends ConsumerStatefulWidget {
   const ChatTab({super.key});
 
@@ -42,10 +45,14 @@ class _ChatTabState extends ConsumerState<ChatTab> {
     if (text.trim().isEmpty) return;
     _inputController.clear();
     ref.read(chatProvider.notifier).sendMessage(text);
+    _scrollToBottom();
+  }
+
+  void _scrollToBottom() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (_scrollController.hasClients) {
         _scrollController.animateTo(
-          _scrollController.position.maxScrollExtent + 180,
+          _scrollController.position.maxScrollExtent + 220,
           duration: const Duration(milliseconds: 280),
           curve: Curves.easeOut,
         );
@@ -55,18 +62,21 @@ class _ChatTabState extends ConsumerState<ChatTab> {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
     final chatState = ref.watch(chatProvider);
-    final kundliAsync = ref.watch(kundliProvider);
-    final selectedLang = ref.watch(chatLanguageProvider);
+    final avatarState = ref.watch(avatarSpeechProvider);
+    final inputLang = ref.watch(inputLanguageProvider);
+    final outputLang = ref.watch(outputLanguageProvider);
+    final autoSpeak = ref.watch(autoSpeakRepliesProvider);
 
-    final chips = selectedLang == 'English' ? _englishChips : _hindiHinglishChips;
+    final chips = outputLang.startsWith('hi') || inputLang.startsWith('hi')
+        ? _hindiHinglishChips
+        : _englishChips;
 
     return Column(
       children: [
-        // Top contextual chart strip + Hindi/English selector
+        // Independent "Speak in (Input)" and "Reply in (Output)" language dropdowns
         Container(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
           decoration: BoxDecoration(
             color: AppTheme.sacredGold.withValues(alpha: 0.08),
             border: Border(
@@ -75,40 +85,51 @@ class _ChatTabState extends ConsumerState<ChatTab> {
           ),
           child: Row(
             children: [
-              const Icon(Icons.auto_awesome, size: 16, color: AppTheme.saffron),
-              const SizedBox(width: 8),
               Expanded(
-                child: kundliAsync.when(
-                  data: (k) => Text(
-                    k == null
-                        ? 'Chart ready'
-                        : '${k.lagnaSanskrit} Lagna • ${k.currentMahadashaLord ?? ''} Dasha',
-                    style: theme.textTheme.labelMedium?.copyWith(fontWeight: FontWeight.w600),
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  loading: () => const Text('Loading chart context...', style: TextStyle(fontSize: 12)),
-                  error: (_, __) => const Text('Birth chart linked', style: TextStyle(fontSize: 12)),
+                child: _LanguageDropdown(
+                  dropdownKey: const Key('input_language_dropdown'),
+                  label: 'Speak in (Input)',
+                  value: inputLang,
+                  options: SupportedLanguages.inputLanguages,
+                  onChanged: (val) {
+                    if (val != null) {
+                      ref.read(inputLanguageProvider.notifier).state = val;
+                    }
+                  },
                 ),
               ),
-              SegmentedButton<String>(
-                showSelectedIcon: false,
-                style: ButtonStyle(
-                  visualDensity: VisualDensity.compact,
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  textStyle: WidgetStateProperty.all(const TextStyle(fontSize: 11)),
+              const SizedBox(width: 8),
+              Expanded(
+                child: _LanguageDropdown(
+                  dropdownKey: const Key('output_language_dropdown'),
+                  label: 'Reply in (Output)',
+                  value: outputLang,
+                  options: SupportedLanguages.outputLanguages,
+                  onChanged: (val) {
+                    if (val != null) {
+                      ref.read(outputLanguageProvider.notifier).state = val;
+                    }
+                  },
                 ),
-                segments: const [
-                  ButtonSegment(value: 'Auto', label: Text('हिं/En')),
-                  ButtonSegment(value: 'English', label: Text('EN')),
-                ],
-                selected: {selectedLang == 'English' ? 'English' : 'Auto'},
-                onSelectionChanged: (sel) {
-                  ref.read(chatLanguageProvider.notifier).state = sel.first;
+              ),
+              const SizedBox(width: 4),
+              IconButton(
+                tooltip: autoSpeak ? 'Voice output ON' : 'Voice output OFF',
+                onPressed: () {
+                  ref.read(autoSpeakRepliesProvider.notifier).state = !autoSpeak;
                 },
+                icon: Icon(
+                  autoSpeak ? Icons.volume_up_rounded : Icons.volume_off_rounded,
+                  color: autoSpeak ? AppTheme.saffron : Colors.grey,
+                  size: 20,
+                ),
               ),
             ],
           ),
         ),
+
+        // Interactive Talking & Lip-Syncing Avatar
+        const TalkingAvatar(),
 
         if (chatState.errorMessage != null)
           MaterialBanner(
@@ -121,7 +142,7 @@ class _ChatTabState extends ConsumerState<ChatTab> {
             ],
           ),
 
-        // Chat thread
+        // Chat bubbles below the avatar
         Expanded(
           child: chatState.isLoadingHistory && chatState.messages.isEmpty
               ? const Center(child: CircularProgressIndicator())
@@ -132,17 +153,29 @@ class _ChatTabState extends ConsumerState<ChatTab> {
                     )
                   : ListView.builder(
                       controller: _scrollController,
-                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 16),
+                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
                       itemCount: chatState.messages.length,
                       itemBuilder: (context, index) {
-                        return _MessageBubble(message: chatState.messages[index]);
+                        final msg = chatState.messages[index];
+                        return _MessageBubble(
+                          message: msg,
+                          onReplayAudio: msg.hasAudio
+                              ? () => ref.read(avatarSpeechProvider.notifier).speak(
+                                    messageId: msg.id,
+                                    audioBase64: msg.audioBase64!,
+                                    mimeType: msg.audioMimeType ?? 'audio/mpeg',
+                                    visemes: msg.visemes,
+                                    languageLabel: msg.detectedLanguage ?? outputLang,
+                                  )
+                              : null,
+                        );
                       },
                     ),
         ),
 
         // Quick-ask suggestion chips
         SizedBox(
-          height: 44,
+          height: 42,
           child: ListView.separated(
             scrollDirection: Axis.horizontal,
             padding: const EdgeInsets.symmetric(horizontal: 14),
@@ -161,13 +194,33 @@ class _ChatTabState extends ConsumerState<ChatTab> {
         ),
         const SizedBox(height: 6),
 
-        // Message input bar
+        // Text input + Mic button + Send button
         SafeArea(
           top: false,
           child: Padding(
             padding: const EdgeInsets.fromLTRB(12, 4, 12, 10),
             child: Row(
               children: [
+                IconButton.filledTonal(
+                  key: const Key('voice_mic_btn'),
+                  tooltip: avatarState.isRecording ? 'Stop & send voice' : 'Tap to speak',
+                  onPressed: chatState.isStreaming
+                      ? null
+                      : () async {
+                          await ref.read(chatProvider.notifier).toggleVoiceRecording();
+                          _scrollToBottom();
+                        },
+                  style: IconButton.styleFrom(
+                    backgroundColor: avatarState.isRecording
+                        ? Colors.redAccent
+                        : AppTheme.sacredGold.withValues(alpha: 0.2),
+                  ),
+                  icon: Icon(
+                    avatarState.isRecording ? Icons.stop_rounded : Icons.mic_rounded,
+                    color: avatarState.isRecording ? Colors.white : AppTheme.saffron,
+                  ),
+                ),
+                const SizedBox(width: 6),
                 Expanded(
                   child: TextField(
                     key: const Key('chat_input'),
@@ -176,13 +229,15 @@ class _ChatTabState extends ConsumerState<ChatTab> {
                     maxLines: 4,
                     textInputAction: TextInputAction.send,
                     onSubmitted: chatState.isStreaming ? null : _sendPrompt,
-                    decoration: const InputDecoration(
-                      hintText: 'Ask in Hindi, Hinglish, or English...',
-                      contentPadding: EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                    decoration: InputDecoration(
+                      hintText: avatarState.isRecording
+                          ? 'Recording voice... tap stop to send'
+                          : 'Ask or tap mic to speak...',
+                      contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
                     ),
                   ),
                 ),
-                const SizedBox(width: 8),
+                const SizedBox(width: 6),
                 if (chatState.isStreaming)
                   IconButton.filled(
                     onPressed: () => ref.read(chatProvider.notifier).cancelStream(),
@@ -205,6 +260,61 @@ class _ChatTabState extends ConsumerState<ChatTab> {
   }
 }
 
+class _LanguageDropdown extends StatelessWidget {
+  const _LanguageDropdown({
+    required this.dropdownKey,
+    required this.label,
+    required this.value,
+    required this.options,
+    required this.onChanged,
+  });
+
+  final Key dropdownKey;
+  final String label;
+  final String value;
+  final List<LanguageOption> options;
+  final ValueChanged<String?> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          label,
+          style: theme.textTheme.labelSmall?.copyWith(
+            color: AppTheme.sacredGold,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+        const SizedBox(height: 2),
+        DropdownButtonFormField<String>(
+          key: dropdownKey,
+          initialValue: options.any((o) => o.code == value) ? value : options.first.code,
+          isExpanded: true,
+          isDense: true,
+          decoration: const InputDecoration(
+            contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          ),
+          items: [
+            for (final opt in options)
+              DropdownMenuItem<String>(
+                value: opt.code,
+                child: Text(
+                  opt.label,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 12),
+                ),
+              ),
+          ],
+          onChanged: onChanged,
+        ),
+      ],
+    );
+  }
+}
+
 class _EmptyChatHero extends StatelessWidget {
   const _EmptyChatHero({
     required this.onSuggestionTap,
@@ -219,36 +329,22 @@ class _EmptyChatHero extends StatelessWidget {
     final theme = Theme.of(context);
     return Center(
       child: SingleChildScrollView(
-        padding: const EdgeInsets.all(24),
+        padding: const EdgeInsets.all(20),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Container(
-              width: 68,
-              height: 68,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                gradient: LinearGradient(
-                  colors: [
-                    AppTheme.saffron.withValues(alpha: 0.2),
-                    AppTheme.sacredGold.withValues(alpha: 0.2),
-                  ],
-                ),
-              ),
-              child: const Icon(Icons.wb_sunny_outlined, size: 34, color: AppTheme.saffron),
+            Text(
+              'Namaste! Speak or type in any language',
+              style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+              textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: 6),
+            Text(
+              'Ask in Hindi, English, Tamil, Japanese, or any language — Jyotish Mitra analyzes your Kundli and replies in your chosen Output language.',
+              textAlign: TextAlign.center,
+              style: theme.textTheme.bodySmall,
             ),
             const SizedBox(height: 14),
-            Text(
-              'Namaste! Ask Jyotish Mitra',
-              style: theme.textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w700),
-            ),
-            const SizedBox(height: 8),
-            Text(
-              'Every answer is grounded in your Lagna, 12 houses, planetary positions, Vimshottari Dasha, and today\'s Panchang.',
-              textAlign: TextAlign.center,
-              style: theme.textTheme.bodyMedium?.copyWith(color: theme.textTheme.bodySmall?.color),
-            ),
-            const SizedBox(height: 18),
             Wrap(
               spacing: 8,
               runSpacing: 8,
@@ -256,7 +352,7 @@ class _EmptyChatHero extends StatelessWidget {
               children: [
                 for (final q in suggestions)
                   ActionChip(
-                    label: Text(q),
+                    label: Text(q, style: const TextStyle(fontSize: 12)),
                     onPressed: () => onSuggestionTap(q),
                   ),
               ],
@@ -269,9 +365,13 @@ class _EmptyChatHero extends StatelessWidget {
 }
 
 class _MessageBubble extends StatelessWidget {
-  const _MessageBubble({required this.message});
+  const _MessageBubble({
+    required this.message,
+    this.onReplayAudio,
+  });
 
   final ChatMessageModel message;
+  final VoidCallback? onReplayAudio;
 
   @override
   Widget build(BuildContext context) {
@@ -308,6 +408,26 @@ class _MessageBubble extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            if (isUser && message.isVoice)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 4),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(Icons.mic_rounded, size: 13, color: AppTheme.saffron),
+                    const SizedBox(width: 4),
+                    Text(
+                      message.detectedLanguage != null
+                          ? 'Voice (${message.detectedLanguage})'
+                          : 'Voice Transcript',
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: AppTheme.saffron,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
             if (!isUser)
               Padding(
                 padding: const EdgeInsets.only(bottom: 4),
@@ -317,12 +437,25 @@ class _MessageBubble extends StatelessWidget {
                     const Icon(Icons.auto_awesome, size: 13, color: AppTheme.sacredGold),
                     const SizedBox(width: 4),
                     Text(
-                      'Jyotish Mitra',
+                      message.detectedLanguage != null
+                          ? 'Jyotish Mitra (${message.detectedLanguage})'
+                          : 'Jyotish Mitra',
                       style: theme.textTheme.labelSmall?.copyWith(
                         color: AppTheme.sacredGold,
                         fontWeight: FontWeight.w700,
                       ),
                     ),
+                    if (onReplayAudio != null) ...[
+                      const SizedBox(width: 8),
+                      InkWell(
+                        onTap: onReplayAudio,
+                        child: const Icon(
+                          Icons.volume_up_rounded,
+                          size: 16,
+                          color: AppTheme.saffron,
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ),

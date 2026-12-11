@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from datetime import date, time
+import json
 from typing import Any, Dict, List, Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
@@ -21,6 +22,7 @@ from app.db.repository import (
     update_remedy_status,
 )
 from app.schemas import (
+    BirthDetails,
     ChatMessageResponse,
     ChatRequest,
     ChatResponse,
@@ -34,6 +36,7 @@ from app.schemas import (
     PanchangResponse,
     RemedyItemResponse,
     RemedyUpdateRequest,
+    VoiceChatResponse,
 )
 from app.services.ai_astrologer import (
     GeminiNotConfiguredError,
@@ -41,6 +44,7 @@ from app.services.ai_astrologer import (
     generate_astrologer_chat,
     generate_daily_insight,
     prepare_chat_session,
+    run_voice_chat,
     stream_astrologer_chat,
 )
 
@@ -220,6 +224,9 @@ def post_chat(
                 db=db,
                 prepared=prepared,
                 message=payload.message,
+                input_language=payload.input_language,
+                output_language=payload.output_language,
+                include_tts=payload.include_tts,
             )
             return ChatResponse(**result)
         except Exception as exc:
@@ -230,6 +237,9 @@ def post_chat(
             db=db,
             prepared=prepared,
             message=payload.message,
+            input_language=payload.input_language,
+            output_language=payload.output_language,
+            include_tts=payload.include_tts,
         ),
         media_type="text/event-stream",
         headers={
@@ -238,6 +248,69 @@ def post_chat(
             "X-Accel-Buffering": "no",
         },
     )
+
+
+@router.post("/voice-chat", response_model=VoiceChatResponse)
+async def post_voice_chat(
+    audio_file: Optional[UploadFile] = File(default=None),
+    message: Optional[str] = Form(default=None),
+    input_language: str = Form(default="auto"),
+    output_language: str = Form(default="en-US"),
+    user_id: Optional[str] = Form(default=None),
+    birth_details_json: Optional[str] = Form(default=None),
+    include_tts: bool = Form(default=True),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> VoiceChatResponse:
+    """Multilingual voice chat: transcribe speech -> Kundli reply in output_language -> TTS + visemes."""
+    if user_id and user_id != current_user.id:
+        raise HTTPException(
+            status_code=403,
+            detail="user_id in form data does not match authenticated token subject.",
+        )
+
+    bd_dict: Optional[Dict[str, Any]] = None
+    if birth_details_json and birth_details_json.strip():
+        try:
+            bd_model = BirthDetails.model_validate(json.loads(birth_details_json))
+            bd_dict = bd_model.model_dump()
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"Invalid birth_details_json: {exc}") from exc
+
+    audio_bytes: Optional[bytes] = None
+    audio_mime = "audio/mp4"
+    if audio_file is not None:
+        audio_bytes = await audio_file.read()
+        if audio_file.content_type:
+            audio_mime = audio_file.content_type
+
+    if not audio_bytes and not (message and message.strip()):
+        raise HTTPException(
+            status_code=400,
+            detail="Provide either a non-empty audio_file or text message.",
+        )
+
+    try:
+        result = run_voice_chat(
+            db=db,
+            auth_user=current_user,
+            audio_bytes=audio_bytes,
+            audio_mime_type=audio_mime,
+            message=message,
+            input_language=input_language,
+            output_language=output_language,
+            birth_details=bd_dict,
+            include_tts=include_tts,
+        )
+        return VoiceChatResponse(**result)
+    except GeminiNotConfiguredError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except MissingBirthDetailsError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Voice chat processing error: {exc}") from exc
 
 
 @router.get("/chat/history", response_model=List[ChatMessageResponse])

@@ -25,6 +25,7 @@ from app.db.repository import (
     save_chat_message,
     save_remedies,
 )
+from app.services.tts_service import synthesize_speech_with_visemes
 
 
 class GeminiNotConfiguredError(RuntimeError):
@@ -33,6 +34,15 @@ class GeminiNotConfiguredError(RuntimeError):
 
 class MissingBirthDetailsError(ValueError):
     """Raised when a user has no cached Kundli/birth details and none were supplied."""
+
+
+class AudioTranscriptionOutput(BaseModel):
+    """Structured speech-to-text output from Gemini multimodal audio."""
+
+    transcript: str = Field(..., description="Exact verbatim transcription of the user's speech.")
+    detected_language: str = Field(
+        ..., description="BCP-47 locale or language name detected in the audio (e.g. hi-IN, en-US, ja-JP)."
+    )
 
 
 class DailyInsightLLMOutput(BaseModel):
@@ -156,9 +166,34 @@ def build_astrological_context(
     }
 
 
-def build_system_prompt(astro_context: Dict[str, Any]) -> str:
-    """Construct the persona and strictly chart-grounded System Prompt."""
+def build_system_prompt(
+    astro_context: Dict[str, Any],
+    input_language: str = "auto",
+    output_language: str = "auto",
+) -> str:
+    """Construct the persona, multilingual translation instruction, and chart-grounded System Prompt."""
     context_json = json.dumps(astro_context, indent=2, ensure_ascii=False)
+
+    out_lang = (output_language or "auto").strip()
+    in_lang = (input_language or "auto").strip()
+
+    if out_lang.lower() == "auto":
+        language_rule = (
+            "2. LANGUAGE MIRRORING: Automatically detect the language and script of the user's latest message "
+            "and reply in that exact language:\n"
+            "   - If the user writes in Hindi (Devanagari script), reply in natural, warm Hindi (Devanagari).\n"
+            "   - If the user writes in Hinglish (Hindi words written in Roman script mixed with English), "
+            "reply in warm, conversational Hinglish.\n"
+            "   - Otherwise reply in the user's exact language.\n"
+        )
+    else:
+        language_rule = (
+            f"2. STRICT MULTILINGUAL TRANSLATION & OUTPUT LANGUAGE: The user's query may arrive in "
+            f"'{in_lang}' or any other language. Understand their question accurately, analyze their Vedic "
+            f"birth chart, and write your ENTIRE response strictly in '{out_lang}' (acting as both an expert "
+            f"Vedic astrologer and fluent native translator). Use natural spoken phrasing suitable for voice playback.\n"
+        )
+
     return (
         "You are Jyotish Mitra, a warm, empathetic, and practical Vedic astrologer (Jyotishi).\n\n"
         "CORE PRINCIPLES:\n"
@@ -166,12 +201,7 @@ def build_system_prompt(astro_context: Dict[str, Any]) -> str:
         "planetary Rashis, Nakshatras, retrograde status, current Vimshottari Mahadasha/Antardasha, and "
         "today's Panchang) MUST come strictly from the verified JSON below. Never invent, guess, or "
         "contradict any placement in this JSON.\n"
-        "2. LANGUAGE MIRRORING: Automatically detect the language and script of the user's latest message "
-        "and reply in that exact language:\n"
-        "   - If the user writes in Hindi (Devanagari script), reply in natural, warm Hindi (Devanagari).\n"
-        "   - If the user writes in Hinglish (Hindi words written in Roman script mixed with English), "
-        "reply in warm, conversational Hinglish.\n"
-        "   - If the user writes in English, reply in clear, warm English.\n"
+        f"{language_rule}"
         "3. NO FEAR-MONGERING: Never predict doom, curses, tragedies, death, or incurable misfortune. "
         "Never pressure the user into expensive rituals or fear-based remedies. Explain challenging "
         "placements or Dashas constructively as periods for patience, self-awareness, and practical effort.\n"
@@ -404,12 +434,50 @@ def prepare_chat_session(
     }
 
 
+def transcribe_audio_with_gemini(
+    audio_bytes: bytes,
+    mime_type: str = "audio/mp4",
+    input_language: str = "auto",
+    gemini_client: Optional[genai.Client] = None,
+) -> AudioTranscriptionOutput:
+    """Transcribe spoken audio in any language using Gemini multimodal audio understanding."""
+    client = _create_gemini_client(gemini_client)
+    model_name = get_gemini_model()
+
+    lang_hint = (
+        "Detect the spoken language automatically."
+        if input_language.strip().lower() == "auto"
+        else f"Expected spoken language/locale: {input_language}."
+    )
+    prompt = (
+        f"Transcribe the user's spoken audio accurately in its original language/script. "
+        f"{lang_hint} Return only the verbatim transcript and detected_language code."
+    )
+
+    audio_part = types.Part.from_bytes(data=audio_bytes, mime_type=mime_type)
+    config = types.GenerateContentConfig(
+        temperature=0.0,
+        response_mime_type="application/json",
+        response_schema=AudioTranscriptionOutput,
+    )
+    resp = client.models.generate_content(
+        model=model_name,
+        contents=[audio_part, prompt],
+        config=config,
+    )
+    raw_text = getattr(resp, "text", "") or "{}"
+    return AudioTranscriptionOutput.model_validate_json(raw_text)
+
+
 def stream_astrologer_chat(
     db: Session,
     prepared: Dict[str, Any],
     message: str,
+    input_language: str = "auto",
+    output_language: str = "auto",
+    include_tts: bool = False,
 ) -> Iterator[str]:
-    """Stream AI response as SSE, persist user & assistant messages, and extract remedies."""
+    """Stream AI response as SSE, persist user & assistant messages, extract remedies, and optional TTS."""
     gemini_client: genai.Client = prepared["gemini_client"]
     user: User = prepared["user"]
     astro_context: Dict[str, Any] = prepared["astro_context"]
@@ -420,7 +488,11 @@ def stream_astrologer_chat(
     # Persist user message immediately before streaming
     save_chat_message(db=db, user_id=user.id, role="user", content=message)
 
-    system_prompt = build_system_prompt(astro_context)
+    system_prompt = build_system_prompt(
+        astro_context,
+        input_language=input_language,
+        output_language=output_language,
+    )
     contents = _build_contents(message=message, chat_history=history)
     model_name = get_gemini_model()
 
@@ -435,6 +507,8 @@ def stream_astrologer_chat(
             "user_id": user.id,
             "chart_loaded_from_cache": from_cache,
             "history_messages_loaded": history_count_loaded,
+            "input_language": input_language,
+            "output_language": output_language,
             "lagna": astro_context["lagna"]["rashi_sanskrit"],
             "current_mahadasha": astro_context["vimshottari_dasha"]["current_mahadasha"],
             "current_antardasha": astro_context["vimshottari_dasha"]["current_antardasha"],
@@ -465,30 +539,46 @@ def stream_astrologer_chat(
     extracted = extract_remedies_from_reply(full_text, gemini_client=gemini_client)
     saved_remedies = save_remedies(db=db, user_id=user.id, remedies_data=extracted)
 
-    yield _format_sse(
-        "done",
-        {
-            "full_text": full_text,
-            "model": model_name,
-            "saved_remedies": [
-                {
-                    "id": r.id,
-                    "title": r.title,
-                    "description": r.description,
-                    "is_completed": r.is_completed,
-                }
-                for r in saved_remedies
-            ],
-        },
-    )
+    done_payload: Dict[str, Any] = {
+        "full_text": full_text,
+        "model": model_name,
+        "output_language": output_language,
+        "saved_remedies": [
+            {
+                "id": r.id,
+                "title": r.title,
+                "description": r.description,
+                "is_completed": r.is_completed,
+            }
+            for r in saved_remedies
+        ],
+    }
+
+    if include_tts:
+        tts_lang = "en-IN" if output_language.lower() == "auto" else output_language
+        tts = synthesize_speech_with_visemes(text=full_text, output_language=tts_lang)
+        done_payload.update(
+            {
+                "audio_base64": tts.audio_base64,
+                "audio_mime_type": tts.audio_mime_type,
+                "visemes": tts.visemes,
+                "tts_provider": tts.provider,
+                "tts_available": tts.tts_available,
+            }
+        )
+
+    yield _format_sse("done", done_payload)
 
 
 def generate_astrologer_chat(
     db: Session,
     prepared: Dict[str, Any],
     message: str,
+    input_language: str = "auto",
+    output_language: str = "auto",
+    include_tts: bool = False,
 ) -> Dict[str, Any]:
-    """Non-streaming AI Vedic Astrologer chat with persistent memory and remedy extraction."""
+    """Non-streaming AI Vedic Astrologer chat with persistent memory, remedy extraction, and optional TTS."""
     gemini_client: genai.Client = prepared["gemini_client"]
     user: User = prepared["user"]
     astro_context: Dict[str, Any] = prepared["astro_context"]
@@ -498,7 +588,11 @@ def generate_astrologer_chat(
 
     save_chat_message(db=db, user_id=user.id, role="user", content=message)
 
-    system_prompt = build_system_prompt(astro_context)
+    system_prompt = build_system_prompt(
+        astro_context,
+        input_language=input_language,
+        output_language=output_language,
+    )
     contents = _build_contents(message=message, chat_history=history)
     model_name = get_gemini_model()
 
@@ -517,10 +611,12 @@ def generate_astrologer_chat(
     extracted = extract_remedies_from_reply(reply_text, gemini_client=gemini_client)
     saved_remedies = save_remedies(db=db, user_id=user.id, remedies_data=extracted)
 
-    return {
+    result: Dict[str, Any] = {
         "user_id": user.id,
         "reply": reply_text,
         "model": model_name,
+        "input_language": input_language,
+        "output_language": output_language,
         "chart_loaded_from_cache": from_cache,
         "history_messages_loaded": history_count_loaded,
         "saved_remedies": [
@@ -538,6 +634,88 @@ def generate_astrologer_chat(
             "current_antardasha": astro_context["vimshottari_dasha"]["current_antardasha"],
             "panchang_date": astro_context["todays_panchang"]["date"],
         },
+    }
+
+    if include_tts:
+        tts_lang = "en-IN" if output_language.lower() == "auto" else output_language
+        tts = synthesize_speech_with_visemes(text=reply_text, output_language=tts_lang)
+        result.update(
+            {
+                "audio_base64": tts.audio_base64,
+                "audio_mime_type": tts.audio_mime_type,
+                "visemes": tts.visemes,
+                "tts_provider": tts.provider,
+                "tts_available": tts.tts_available,
+            }
+        )
+
+    return result
+
+
+def run_voice_chat(
+    db: Session,
+    auth_user: AuthenticatedUser,
+    audio_bytes: Optional[bytes] = None,
+    audio_mime_type: str = "audio/mp4",
+    message: Optional[str] = None,
+    input_language: str = "auto",
+    output_language: str = "en-US",
+    birth_details: Optional[Dict[str, Any]] = None,
+    include_tts: bool = True,
+    client: Optional[genai.Client] = None,
+) -> Dict[str, Any]:
+    """Handle multilingual /api/voice-chat: transcribe audio -> Kundli analysis + translation -> TTS + visemes."""
+    prepared = prepare_chat_session(
+        db=db,
+        auth_user=auth_user,
+        birth_details=birth_details,
+        client=client,
+    )
+    gemini_client: genai.Client = prepared["gemini_client"]
+
+    if audio_bytes:
+        stt = transcribe_audio_with_gemini(
+            audio_bytes=audio_bytes,
+            mime_type=audio_mime_type,
+            input_language=input_language,
+            gemini_client=gemini_client,
+        )
+        user_transcript = stt.transcript.strip()
+        detected_input_lang = stt.detected_language
+    elif message and message.strip():
+        user_transcript = message.strip()
+        detected_input_lang = input_language
+    else:
+        raise ValueError("Provide either an audio_file or a non-empty message.")
+
+    if not user_transcript:
+        raise ValueError("Audio transcription returned empty text.")
+
+    chat_result = generate_astrologer_chat(
+        db=db,
+        prepared=prepared,
+        message=user_transcript,
+        input_language=detected_input_lang,
+        output_language=output_language,
+        include_tts=include_tts,
+    )
+
+    return {
+        "user_id": chat_result["user_id"],
+        "user_transcript": user_transcript,
+        "detected_input_language": detected_input_lang,
+        "output_language": output_language,
+        "reply": chat_result["reply"],
+        "model": chat_result["model"],
+        "chart_loaded_from_cache": chat_result["chart_loaded_from_cache"],
+        "history_messages_loaded": chat_result["history_messages_loaded"],
+        "saved_remedies": chat_result["saved_remedies"],
+        "astrological_summary": chat_result["astrological_summary"],
+        "audio_base64": chat_result.get("audio_base64"),
+        "audio_mime_type": chat_result.get("audio_mime_type"),
+        "visemes": chat_result.get("visemes", []),
+        "tts_provider": chat_result.get("tts_provider", "none"),
+        "tts_available": chat_result.get("tts_available", False),
     }
 
 
