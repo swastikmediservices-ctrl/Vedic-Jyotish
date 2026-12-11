@@ -1,4 +1,4 @@
-"""Tests for AI Vedic Astrologer chat (/api/chat) and /api/daily-insight."""
+"""Tests for AI Vedic Astrologer chat (/api/chat) and /api/daily-insight with DB persistence."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 
 from app.main import app
 from app.services import ai_astrologer
+from tests.conftest import auth_headers
 
 client = TestClient(app)
 
@@ -32,11 +33,27 @@ class _FakeModels:
     def generate_content_stream(self, *, model: str, contents: Any, config: Any) -> Any:
         self.calls.append({"mode": "stream", "model": model, "contents": contents, "config": config})
         yield SimpleNamespace(text="Namaste! ")
-        yield SimpleNamespace(text="Aapka Karka Lagna hai aur ")
-        yield SimpleNamespace(text="Moon Dhanu Rashi mein sthit hai.")
+        yield SimpleNamespace(text="Aapka Karka Lagna hai aur Moon Dhanu Rashi mein sthit hai.\n")
+        yield SimpleNamespace(
+            text="- **Surya Arghya**: Offer water to the rising Sun each morning for clarity."
+        )
 
     def generate_content(self, *, model: str, contents: Any, config: Any) -> Any:
         self.calls.append({"mode": "sync", "model": model, "contents": contents, "config": config})
+        schema = getattr(config, "response_schema", None)
+        if schema is ai_astrologer.RemedyExtractionOutput:
+            return SimpleNamespace(
+                text=json.dumps(
+                    {
+                        "remedies": [
+                            {
+                                "title": "Surya Arghya",
+                                "description": "Offer water to the rising Sun each morning for clarity.",
+                            }
+                        ]
+                    }
+                )
+            )
         if getattr(config, "response_mime_type", None) == "application/json":
             return SimpleNamespace(
                 text=json.dumps(
@@ -61,16 +78,12 @@ class _FakeGeminiClient:
         self.models = _FakeModels()
 
 
-@pytest.fixture(autouse=True)
-def _reset_cache() -> None:
-    ai_astrologer.chart_cache.clear()
-
-
 def test_chat_requires_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
     """When GEMINI_API_KEY is missing, /api/chat returns HTTP 503 cleanly."""
     monkeypatch.setenv("GEMINI_API_KEY", "")
     resp = client.post(
         "/api/chat",
+        headers=auth_headers("u_no_key"),
         json={
             "user_id": "u_no_key",
             "birth_details": SAMPLE_BIRTH_DETAILS,
@@ -82,10 +95,11 @@ def test_chat_requires_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_chat_requires_birth_details_on_first_call(monkeypatch: pytest.MonkeyPatch) -> None:
-    """When no cached chart exists for user_id and birth_details is omitted, return HTTP 400."""
+    """When no DB Kundli exists for user and birth_details is omitted, return HTTP 400."""
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     resp = client.post(
         "/api/chat",
+        headers=auth_headers("unknown_user"),
         json={
             "user_id": "unknown_user",
             "message": "Mera career kaisa rahega?",
@@ -95,15 +109,17 @@ def test_chat_requires_birth_details_on_first_call(monkeypatch: pytest.MonkeyPat
     assert "birth_details" in resp.json()["detail"]
 
 
-def test_chat_sse_streaming_and_prompt_grounding(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify SSE streaming, system prompt chart/panchang injection, and chart caching."""
+def test_chat_sse_streaming_and_db_persistence(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify SSE streaming, system prompt chart/panchang injection, DB caching, and remedy saving."""
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     fake_client = _FakeGeminiClient()
     monkeypatch.setattr(ai_astrologer, "_create_gemini_client", lambda client=None: fake_client)
 
+    headers = auth_headers("user_123")
     with client.stream(
         "POST",
         "/api/chat",
+        headers=headers,
         json={
             "user_id": "user_123",
             "birth_details": SAMPLE_BIRTH_DETAILS,
@@ -121,12 +137,11 @@ def test_chat_sse_streaming_and_prompt_grounding(monkeypatch: pytest.MonkeyPatch
     assert "event: metadata" in body
     assert "event: delta" in body
     assert "event: done" in body
-    assert "Namaste! Aapka Karka Lagna hai aur Moon Dhanu Rashi mein sthit hai." in body
+    assert "Surya Arghya" in body
 
-    # Inspect the system instruction injected into Gemini
-    assert len(fake_client.models.calls) == 1
-    call = fake_client.models.calls[0]
-    sys_prompt = call["config"].system_instruction
+    # Inspect the system instruction injected into Gemini (first call was stream)
+    stream_call = fake_client.models.calls[0]
+    sys_prompt = stream_call["config"].system_instruction
     assert "ASTROLOGICAL_CONTEXT_JSON" in sys_prompt
     assert "Karka" in sys_prompt
     assert "Dhanu" in sys_prompt
@@ -135,15 +150,11 @@ def test_chat_sse_streaming_and_prompt_grounding(monkeypatch: pytest.MonkeyPatch
     assert "Hinglish" in sys_prompt
     assert "NO FEAR-MONGERING" in sys_prompt
 
-    # Verify chat_history roles mapped properly (assistant -> model) + latest user message
-    contents = call["contents"]
-    assert [c.role for c in contents] == ["user", "model", "user"]
-
-    # Follow-up call omitting birth_details should load Kundli from cache
+    # Follow-up call omitting birth_details should load Kundli from users table AND load DB messages
     follow_up = client.post(
         "/api/chat",
+        headers=headers,
         json={
-            "user_id": "user_123",
             "message": "What should I focus on today?",
             "stream": False,
         },
@@ -151,8 +162,16 @@ def test_chat_sse_streaming_and_prompt_grounding(monkeypatch: pytest.MonkeyPatch
     assert follow_up.status_code == 200
     data = follow_up.json()
     assert data["chart_loaded_from_cache"] is True
+    assert data["history_messages_loaded"] == 2
     assert data["astrological_summary"]["lagna"] == "Karka"
-    assert "Karka Lagna" in data["reply"]
+
+    # Verify remedy persisted into remedies table
+    remedies_resp = client.get("/api/remedies", headers=headers)
+    assert remedies_resp.status_code == 200
+    remedies = remedies_resp.json()
+    assert len(remedies) == 1
+    assert remedies[0]["title"] == "Surya Arghya"
+    assert remedies[0]["is_completed"] is False
 
 
 def test_daily_insight_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -163,6 +182,7 @@ def test_daily_insight_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
 
     resp = client.post(
         "/api/daily-insight",
+        headers=auth_headers("daily_user"),
         json={
             "birth_details": SAMPLE_BIRTH_DETAILS,
             "date": "2026-12-10",

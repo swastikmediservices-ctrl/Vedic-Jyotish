@@ -1,23 +1,27 @@
-# Vedic Astrology Backend (FastAPI + Swiss Ephemeris)
+# Vedic Astrology Backend (FastAPI + Swiss Ephemeris + Gemini + PostgreSQL)
 
-Offline-capable Vedic Astrology (Jyotish) backend powered by **FastAPI** and **`pyswisseph`** configured with **Lahiri (Chitra Paksha) Ayanamsa**. No paid third-party astrology APIs are used.
+Vedic Astrology (Jyotish) backend powered by **FastAPI**, **`pyswisseph`** (Lahiri Ayanamsa), **Google Gemini (`google-genai`)**, **SQLAlchemy 2.0 + Alembic** (PostgreSQL / Supabase), and **JWT Authentication** (compatible with Supabase Auth and Firebase Auth).
 
 ## Features
 
 - **`/api/kundli`** (`POST` & `GET`):
-  - Sidereal **Lagna (Ascendant)** and **12 house positions** (supports `whole_sign`, `equal`, `placidus`, `sripati`).
-  - **9 Grahas** (`Sun`, `Moon`, `Mars`, `Mercury`, `Jupiter`, `Venus`, `Saturn`, `Rahu`, `Ketu`) with degrees, retrograde status, **Rashi**, **Nakshatra + Pada**, and house placement.
-  - **Vimshottari Dasha** (120-year Mahadasha & Antardasha timeline, birth balance, and current active periods).
+  - Sidereal **Lagna (Ascendant)**, **12 house positions**, **9 Grahas**, and **Vimshottari Dasha**.
+  - **PostgreSQL Kundli Caching**: Caches `cached_kundli_json` in the `users` table so repeated requests return instantly without recalculation.
 - **`/api/panchang`** (`POST` & `GET`):
-  - Daily **Vara**, **Tithi** (with Paksha), **Nakshatra** (+ Pada), **Yoga**, **Karana**, **Sunrise/Sunset**, and exact boundary end times.
+  - Daily **Vara**, **Tithi**, **Nakshatra**, **Yoga**, **Karana**, **Sunrise/Sunset**, and exact boundary end times.
 - **`/api/matchmaking`** (`POST`):
-  - **Ashtakoota Gun Milan** (36 points across Varna, Vashya, Tara, Yoni, Graha Maitri, Gana, Bhakoot, and Nadi) plus **Manglik (Kuja Dosha)** analysis.
-- **`/api/chat`** (`POST`, SSE streaming & JSON):
-  - AI Vedic Astrologer chat powered by **Google Gemini (`google-genai`)**. Automatically computes/caches the user's Kundli and today's Panchang into the system prompt, mirrors Hindi/Hinglish/English, and streams responses via Server-Sent Events (`text/event-stream`).
+  - **Ashtakoota Gun Milan** (36 points) + **Manglik (Kuja Dosha)** analysis.
+- **`/api/chat`** (`POST`, SSE streaming & JSON) & **`/api/chat/history`** (`GET`):
+  - AI Vedic Astrologer chat powered by **Google Gemini (`google-genai`)**.
+  - Automatically loads the last **10 messages** from `chat_messages`, saves new user & AI messages, injects cached Kundli + today's Panchang JSON, mirrors Hindi/Hinglish/English, and extracts/saves Vedic remedies into `remedies`.
+- **`/api/remedies`** (`GET`) & **`/api/remedies/{remedy_id}`** (`PATCH`):
+  - View and track completion status of AI-suggested Vedic remedies.
 - **`/api/daily-insight`** (`POST`):
-  - Personalized daily horoscope, lucky colour, lucky number, and practical tip grounded in the user's Moon sign and current Panchang.
+  - Personalized daily horoscope, lucky colour, and lucky number grounded in Moon sign and Panchang.
+- **JWT Auth Middleware**:
+  - Protects all `/api/*` endpoints with `Authorization: Bearer <token>` (supports Supabase HS256/JWKS, Firebase Auth RS256 ID tokens, and HS256 `JWT_SECRET`).
 
-## Setup & Run
+## Setup & Migrations
 
 ```powershell
 cd backend
@@ -25,7 +29,12 @@ python -m venv .venv
 .\.venv\Scripts\activate
 pip install -r requirements.txt
 copy .env.example .env
-# Add your GEMINI_API_KEY in .env (default model: gemini-3.5-flash-lite)
+# Configure DATABASE_URL, SUPABASE_JWT_SECRET / FIREBASE_PROJECT_ID, and GEMINI_API_KEY in .env
+
+# Run Alembic database migrations
+alembic upgrade head
+
+# Start API server
 uvicorn app.main:app --reload --port 8000
 ```
 
@@ -34,9 +43,11 @@ Interactive Swagger docs will be available at `http://localhost:8000/docs`.
 ## Verification & Tests
 
 ```powershell
-# Run pytest suite
+# Run full pytest suite (astronomy, AI chat, JWT auth, DB caching, chat memory, remedies)
 pytest -v
 
-# Run standalone verification script
+# Run standalone verification scripts
 python verify.py
+python verify_chat.py
+python verify_db.py
 ```

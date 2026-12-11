@@ -57,6 +57,10 @@ class KundliRequest(BirthDetails):
         default=None,
         description="Optional reference datetime for determining active Mahadasha/Antardasha.",
     )
+    force_recalculate: bool = Field(
+        default=False,
+        description="Bypass DB cache and recompute Kundli.",
+    )
 
 
 class PanchangRequest(BaseModel):
@@ -142,20 +146,48 @@ class ChatTurn(BaseModel):
 class ChatRequest(BaseModel):
     """Request payload for /api/chat."""
 
-    user_id: str = Field(..., min_length=1, description="Unique user identifier for chart caching.")
+    user_id: Optional[str] = Field(
+        default=None,
+        description="Optional user identifier (must match authenticated JWT subject if provided).",
+    )
     birth_details: Optional[BirthDetails] = Field(
         default=None,
-        description="Birth details. Required on first request for a user_id; optional on follow-up turns.",
+        description="Birth details. Required if not yet stored in users table; optional on follow-up turns.",
     )
     message: str = Field(..., min_length=1, description="User's question or message.")
     chat_history: Optional[List[ChatTurn]] = Field(
         default=None,
-        description="Optional prior conversation turns.",
+        description="Optional fallback conversation turns when DB history is empty.",
     )
     stream: bool = Field(
         default=True,
         description="Stream response via Server-Sent Events (default True). Set False for a single JSON response.",
     )
+
+
+class RemedyItemResponse(BaseModel):
+    """Saved Vedic remedy returned by API."""
+
+    id: int
+    title: str
+    description: str
+    is_completed: bool
+    created_at: Optional[datetime.datetime] = None
+
+
+class RemedyUpdateRequest(BaseModel):
+    """Payload to mark a remedy completed or pending."""
+
+    is_completed: bool
+
+
+class ChatMessageResponse(BaseModel):
+    """Persisted chat message item."""
+
+    id: int
+    role: Literal["user", "assistant"]
+    content: str
+    created_at: datetime.datetime
 
 
 class ChatResponse(BaseModel):
@@ -165,6 +197,8 @@ class ChatResponse(BaseModel):
     reply: str
     model: str
     chart_loaded_from_cache: bool
+    history_messages_loaded: int = 0
+    saved_remedies: List[RemedyItemResponse] = Field(default_factory=list)
     astrological_summary: Dict[str, Any]
 
 

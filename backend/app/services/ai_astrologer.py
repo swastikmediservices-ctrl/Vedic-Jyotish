@@ -1,21 +1,30 @@
-"""AI Vedic Astrologer service powered by Google Gemini (google-genai SDK)."""
+"""AI Vedic Astrologer service powered by Google Gemini (google-genai) with DB persistence."""
 
 from __future__ import annotations
 
-import hashlib
 import json
-import threading
-from datetime import date, datetime, time, timedelta, timezone
+import re
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
 
 from app.config import get_gemini_api_key, get_gemini_model
+from app.core.auth import AuthenticatedUser
 from app.core.kundli import generate_kundli
 from app.core.panchang import generate_panchang
+from app.db.models import User
+from app.db.repository import (
+    ensure_user,
+    get_or_compute_user_kundli,
+    get_recent_chat_messages,
+    save_chat_message,
+    save_remedies,
+)
 
 
 class GeminiNotConfiguredError(RuntimeError):
@@ -23,7 +32,7 @@ class GeminiNotConfiguredError(RuntimeError):
 
 
 class MissingBirthDetailsError(ValueError):
-    """Raised when a user has no cached Kundli and no birth_details were supplied."""
+    """Raised when a user has no cached Kundli/birth details and none were supplied."""
 
 
 class DailyInsightLLMOutput(BaseModel):
@@ -41,56 +50,31 @@ class DailyInsightLLMOutput(BaseModel):
     )
 
 
-class ChartCache:
-    """Thread-safe in-memory cache storing each user's computed Kundli."""
+class ExtractedRemedyItem(BaseModel):
+    """Single extracted Vedic remedy item."""
 
-    def __init__(self) -> None:
-        self._lock = threading.RLock()
-        self._store: Dict[str, Tuple[str, Dict[str, Any], Dict[str, Any]]] = {}
-
-    @staticmethod
-    def _fingerprint(birth_details: Dict[str, Any]) -> str:
-        serialized = json.dumps(birth_details, sort_keys=True, default=str)
-        return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
-
-    def get_or_compute(
-        self,
-        user_id: str,
-        birth_details: Optional[Dict[str, Any]] = None,
-    ) -> Tuple[Dict[str, Any], Dict[str, Any], bool]:
-        """Return (kundli, birth_details_dict, loaded_from_cache)."""
-        with self._lock:
-            existing = self._store.get(user_id)
-            if birth_details is None:
-                if existing is None:
-                    raise MissingBirthDetailsError(
-                        f"No cached Kundli found for user_id '{user_id}'. Please provide birth_details."
-                    )
-                _, cached_kundli, cached_bd = existing
-                return cached_kundli, cached_bd, True
-
-            fp = self._fingerprint(birth_details)
-            if existing is not None and existing[0] == fp:
-                _, cached_kundli, cached_bd = existing
-                return cached_kundli, cached_bd, True
-
-            kundli = generate_kundli(
-                birth_date=birth_details["date_of_birth"],
-                birth_time=birth_details["time_of_birth"],
-                latitude=birth_details["latitude"],
-                longitude=birth_details["longitude"],
-                timezone_name=birth_details.get("timezone"),
-                timezone_offset=birth_details.get("timezone_offset"),
-            )
-            self._store[user_id] = (fp, kundli, dict(birth_details))
-            return kundli, dict(birth_details), False
-
-    def clear(self) -> None:
-        with self._lock:
-            self._store.clear()
+    title: str = Field(..., description="Short concise title of the Vedic remedy (max 80 chars).")
+    description: str = Field(..., description="Clear actionable instruction for the remedy.")
 
 
-chart_cache = ChartCache()
+class RemedyExtractionOutput(BaseModel):
+    """Structured list of practical Vedic remedies extracted from an assistant response."""
+
+    remedies: List[ExtractedRemedyItem] = Field(default_factory=list)
+
+
+_REMEDY_KEYWORDS_RE = re.compile(
+    r"\b("
+    r"remedy|remedies|upaya|upay|upaye|mantra|chant|japa|donate|donation|daan|"
+    r"fast|fasting|vrat|meditate|meditation|surya|arghya|hanuman|chalisa|"
+    r"gayatri|tulsi|diya|lamp|rudraksha|puja|charity|gratitude|temple|namah"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_REMEDY_LINE_RE = re.compile(
+    r"^\s*(?:[-*]|\d+[.)])\s*(?:\*\*(?P<bold>[^*:]+?)(?::)?\*\*\s*[:-]?\s*)?(?P<body>.+)$"
+)
 
 
 def _resolve_today_date(
@@ -192,7 +176,8 @@ def build_system_prompt(astro_context: Dict[str, Any]) -> str:
         "Never pressure the user into expensive rituals or fear-based remedies. Explain challenging "
         "placements or Dashas constructively as periods for patience, self-awareness, and practical effort.\n"
         "4. PRACTICAL & EMPATHETIC TONE: Acknowledge the user's feelings, weave in the relevant house/planet/Dasha "
-        "from their chart concisely, and offer grounded, actionable life guidance.\n\n"
+        "from their chart concisely, and offer gentle, accessible Vedic remedies (Upaya) like mindfulness, "
+        "charity, mantra, or routine habits only when genuinely helpful.\n\n"
         "<ASTROLOGICAL_CONTEXT_JSON>\n"
         f"{context_json}\n"
         "</ASTROLOGICAL_CONTEXT_JSON>"
@@ -240,59 +225,203 @@ def _format_sse(event: str, data: Dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
-def validate_chat_prerequisites(
-    user_id: str,
-    birth_details: Optional[Dict[str, Any]] = None,
-    client: Optional[genai.Client] = None,
-) -> genai.Client:
-    """Validate Gemini API key and chart availability before starting an SSE stream."""
-    gemini_client = _create_gemini_client(client)
-    chart_cache.get_or_compute(user_id=user_id, birth_details=birth_details)
-    return gemini_client
+def _extract_remedies_heuristic(reply_text: str) -> List[Dict[str, str]]:
+    """Fallback deterministic extractor for bulleted/numbered Vedic remedy lines."""
+    if not _REMEDY_KEYWORDS_RE.search(reply_text):
+        return []
+
+    extracted: List[Dict[str, str]] = []
+    for line in reply_text.splitlines():
+        match = _REMEDY_LINE_RE.match(line)
+        if not match:
+            continue
+        bold_title = (match.group("bold") or "").strip()
+        body = match.group("body").strip()
+        combined = f"{bold_title} {body}"
+        if not _REMEDY_KEYWORDS_RE.search(combined):
+            continue
+
+        if bold_title:
+            title = bold_title[:120]
+            description = body
+        else:
+            clean_body = re.sub(r"\*\*(.+?)\*\*", r"\1", body)
+            if ":" in clean_body and len(clean_body.split(":", 1)[0]) <= 80:
+                head, tail = clean_body.split(":", 1)
+                title = head.strip()
+                description = tail.strip() or clean_body
+            else:
+                words = clean_body.split()
+                title = " ".join(words[:6]).rstrip(".,;:")
+                description = clean_body
+        if title and description:
+            extracted.append({"title": title, "description": description})
+    return extracted[:5]
 
 
-def prepare_chat_context(
-    user_id: str,
+def extract_remedies_from_reply(
+    reply_text: str,
+    gemini_client: Optional[genai.Client] = None,
+) -> List[Dict[str, str]]:
+    """Extract practical Vedic remedies suggested in the assistant reply."""
+    if not reply_text or not _REMEDY_KEYWORDS_RE.search(reply_text):
+        return []
+
+    if gemini_client is not None:
+        try:
+            model_name = get_gemini_model()
+            config = types.GenerateContentConfig(
+                system_instruction=(
+                    "Extract only explicit, actionable Vedic remedies / Upayas (such as mantra chanting, "
+                    "charity/daan, fasting, Surya Arghya, meditation, or planetary habits) recommended "
+                    "in the assistant message. Return an empty list if no specific remedies were suggested."
+                ),
+                temperature=0.0,
+                response_mime_type="application/json",
+                response_schema=RemedyExtractionOutput,
+            )
+            resp = gemini_client.models.generate_content(
+                model=model_name,
+                contents=reply_text,
+                config=config,
+            )
+            raw_json = getattr(resp, "text", "") or ""
+            parsed = RemedyExtractionOutput.model_validate_json(raw_json)
+            if parsed.remedies:
+                return [
+                    {"title": r.title.strip(), "description": r.description.strip()}
+                    for r in parsed.remedies
+                    if r.title.strip() and r.description.strip()
+                ]
+        except Exception:
+            pass
+
+    return _extract_remedies_heuristic(reply_text)
+
+
+def _resolve_user_kundli_and_location(
+    db: Session,
+    user: User,
     birth_details: Optional[Dict[str, Any]] = None,
+) -> Tuple[Dict[str, Any], Dict[str, Any], bool]:
+    """Load cached Kundli from users table or compute/persist it."""
+    if birth_details is not None:
+        kundli, from_cache = get_or_compute_user_kundli(
+            db=db,
+            user=user,
+            birth_date=birth_details["date_of_birth"],
+            birth_time=birth_details["time_of_birth"],
+            latitude=birth_details["latitude"],
+            longitude=birth_details["longitude"],
+            timezone_name=birth_details.get("timezone"),
+            timezone_offset=birth_details.get("timezone_offset"),
+        )
+        return kundli, dict(birth_details), from_cache
+
+    if (
+        user.dob is None
+        or user.tob is None
+        or user.latitude is None
+        or user.longitude is None
+    ):
+        if user.cached_kundli_json is None:
+            raise MissingBirthDetailsError(
+                f"No saved birth details or cached Kundli found for user '{user.id}'. "
+                "Please provide birth_details."
+            )
+        meta = user.cached_kundli_json.get("metadata", {})
+        loc = {
+            "latitude": float(meta.get("latitude", 28.6139)),
+            "longitude": float(meta.get("longitude", 77.2090)),
+            "timezone": None,
+            "timezone_offset": float(meta.get("timezone_offset_hours", 0.0)),
+        }
+        return dict(user.cached_kundli_json), loc, True
+
+    kundli, from_cache = get_or_compute_user_kundli(
+        db=db,
+        user=user,
+        birth_date=user.dob,
+        birth_time=user.tob,
+        latitude=user.latitude,
+        longitude=user.longitude,
+        timezone_name=user.timezone,
+        timezone_offset=user.timezone_offset,
+    )
+    loc = {
+        "latitude": user.latitude,
+        "longitude": user.longitude,
+        "timezone": user.timezone,
+        "timezone_offset": user.timezone_offset,
+    }
+    return kundli, loc, from_cache
+
+
+def prepare_chat_session(
+    db: Session,
+    auth_user: AuthenticatedUser,
+    birth_details: Optional[Dict[str, Any]] = None,
+    explicit_chat_history: Optional[List[Dict[str, str]]] = None,
     target_date: Optional[date] = None,
-) -> Tuple[Dict[str, Any], bool]:
-    """Compute or load user's Kundli and today's Panchang, returning (astro_context, cached)."""
-    kundli, resolved_bd, from_cache = chart_cache.get_or_compute(
-        user_id=user_id,
+    client: Optional[genai.Client] = None,
+) -> Dict[str, Any]:
+    """Validate prerequisites, load/cache Kundli, load last 10 DB messages, and compute Panchang."""
+    gemini_client = _create_gemini_client(client)
+    user = ensure_user(db, auth_user)
+    kundli, loc, from_cache = _resolve_user_kundli_and_location(
+        db=db,
+        user=user,
         birth_details=birth_details,
     )
+
     today = _resolve_today_date(
-        timezone_name=resolved_bd.get("timezone"),
-        timezone_offset=resolved_bd.get("timezone_offset"),
+        timezone_name=loc.get("timezone"),
+        timezone_offset=loc.get("timezone_offset"),
         target_date=target_date,
     )
     panchang = generate_panchang(
         target_date=today,
         target_time=None,
-        latitude=resolved_bd["latitude"],
-        longitude=resolved_bd["longitude"],
-        timezone_name=resolved_bd.get("timezone"),
-        timezone_offset=resolved_bd.get("timezone_offset"),
+        latitude=float(loc["latitude"]),
+        longitude=float(loc["longitude"]),
+        timezone_name=loc.get("timezone"),
+        timezone_offset=loc.get("timezone_offset"),
     )
     astro_context = build_astrological_context(kundli=kundli, panchang=panchang)
-    return astro_context, from_cache
+
+    # Fetch last 10 messages from PostgreSQL/SQLite for persistent conversation memory
+    recent_rows = get_recent_chat_messages(db=db, user_id=user.id, limit=10)
+    db_history = [{"role": row.role, "content": row.content} for row in recent_rows]
+    combined_history = db_history if db_history else (explicit_chat_history or [])
+
+    return {
+        "gemini_client": gemini_client,
+        "user": user,
+        "astro_context": astro_context,
+        "chart_loaded_from_cache": from_cache,
+        "history": combined_history,
+        "history_count_loaded": len(db_history),
+    }
 
 
 def stream_astrologer_chat(
-    user_id: str,
+    db: Session,
+    prepared: Dict[str, Any],
     message: str,
-    birth_details: Optional[Dict[str, Any]] = None,
-    chat_history: Optional[List[Dict[str, str]]] = None,
-    client: Optional[genai.Client] = None,
 ) -> Iterator[str]:
-    """Stream AI Vedic Astrologer responses as Server-Sent Events (SSE)."""
-    gemini_client = _create_gemini_client(client)
-    astro_context, from_cache = prepare_chat_context(
-        user_id=user_id,
-        birth_details=birth_details,
-    )
+    """Stream AI response as SSE, persist user & assistant messages, and extract remedies."""
+    gemini_client: genai.Client = prepared["gemini_client"]
+    user: User = prepared["user"]
+    astro_context: Dict[str, Any] = prepared["astro_context"]
+    from_cache: bool = prepared["chart_loaded_from_cache"]
+    history: List[Dict[str, str]] = prepared["history"]
+    history_count_loaded: int = prepared["history_count_loaded"]
+
+    # Persist user message immediately before streaming
+    save_chat_message(db=db, user_id=user.id, role="user", content=message)
+
     system_prompt = build_system_prompt(astro_context)
-    contents = _build_contents(message=message, chat_history=chat_history)
+    contents = _build_contents(message=message, chat_history=history)
     model_name = get_gemini_model()
 
     config = types.GenerateContentConfig(
@@ -303,8 +432,9 @@ def stream_astrologer_chat(
     yield _format_sse(
         "metadata",
         {
-            "user_id": user_id,
+            "user_id": user.id,
             "chart_loaded_from_cache": from_cache,
+            "history_messages_loaded": history_count_loaded,
             "lagna": astro_context["lagna"]["rashi_sanskrit"],
             "current_mahadasha": astro_context["vimshottari_dasha"]["current_mahadasha"],
             "current_antardasha": astro_context["vimshottari_dasha"]["current_antardasha"],
@@ -329,30 +459,47 @@ def stream_astrologer_chat(
         yield _format_sse("error", {"detail": str(exc)})
         return
 
+    full_text = "".join(chunks)
+    save_chat_message(db=db, user_id=user.id, role="assistant", content=full_text)
+
+    extracted = extract_remedies_from_reply(full_text, gemini_client=gemini_client)
+    saved_remedies = save_remedies(db=db, user_id=user.id, remedies_data=extracted)
+
     yield _format_sse(
         "done",
         {
-            "full_text": "".join(chunks),
+            "full_text": full_text,
             "model": model_name,
+            "saved_remedies": [
+                {
+                    "id": r.id,
+                    "title": r.title,
+                    "description": r.description,
+                    "is_completed": r.is_completed,
+                }
+                for r in saved_remedies
+            ],
         },
     )
 
 
 def generate_astrologer_chat(
-    user_id: str,
+    db: Session,
+    prepared: Dict[str, Any],
     message: str,
-    birth_details: Optional[Dict[str, Any]] = None,
-    chat_history: Optional[List[Dict[str, str]]] = None,
-    client: Optional[genai.Client] = None,
 ) -> Dict[str, Any]:
-    """Non-streaming AI Vedic Astrologer chat response."""
-    gemini_client = _create_gemini_client(client)
-    astro_context, from_cache = prepare_chat_context(
-        user_id=user_id,
-        birth_details=birth_details,
-    )
+    """Non-streaming AI Vedic Astrologer chat with persistent memory and remedy extraction."""
+    gemini_client: genai.Client = prepared["gemini_client"]
+    user: User = prepared["user"]
+    astro_context: Dict[str, Any] = prepared["astro_context"]
+    from_cache: bool = prepared["chart_loaded_from_cache"]
+    history: List[Dict[str, str]] = prepared["history"]
+    history_count_loaded: int = prepared["history_count_loaded"]
+
+    save_chat_message(db=db, user_id=user.id, role="user", content=message)
+
     system_prompt = build_system_prompt(astro_context)
-    contents = _build_contents(message=message, chat_history=chat_history)
+    contents = _build_contents(message=message, chat_history=history)
     model_name = get_gemini_model()
 
     config = types.GenerateContentConfig(
@@ -365,11 +512,26 @@ def generate_astrologer_chat(
         config=config,
     )
     reply_text = getattr(response, "text", "") or ""
+
+    save_chat_message(db=db, user_id=user.id, role="assistant", content=reply_text)
+    extracted = extract_remedies_from_reply(reply_text, gemini_client=gemini_client)
+    saved_remedies = save_remedies(db=db, user_id=user.id, remedies_data=extracted)
+
     return {
-        "user_id": user_id,
+        "user_id": user.id,
         "reply": reply_text,
         "model": model_name,
         "chart_loaded_from_cache": from_cache,
+        "history_messages_loaded": history_count_loaded,
+        "saved_remedies": [
+            {
+                "id": r.id,
+                "title": r.title,
+                "description": r.description,
+                "is_completed": r.is_completed,
+            }
+            for r in saved_remedies
+        ],
         "astrological_summary": {
             "lagna": astro_context["lagna"]["rashi_sanskrit"],
             "current_mahadasha": astro_context["vimshottari_dasha"]["current_mahadasha"],

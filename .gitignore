@@ -15,6 +15,20 @@ htmlcov/
 .env.*
 !.env.example
 
+# Local SQLite database files
+*.db
+*.sqlite
+*.sqlite3
+
+# Flutter / Dart build & tool artifacts
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+build/
+**/android/.gradle/
+**/ios/Pods/
+
 # IDE / OS
 .vscode/
 .idea/

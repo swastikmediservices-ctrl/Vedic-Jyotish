@@ -13,6 +13,7 @@ from app.core.kundli import generate_kundli
 from app.core.matchmaking import evaluate_matchmaking
 from app.core.panchang import generate_panchang
 from app.main import app
+from tests.conftest import auth_headers
 
 client = TestClient(app)
 
@@ -146,12 +147,15 @@ def test_matchmaking_ashtakoota() -> None:
 
 def test_fastapi_endpoints() -> None:
     """Verify /health, /api/kundli, /api/panchang, and /api/matchmaking HTTP endpoints."""
+    headers = auth_headers("astro-test-user")
+
     health_resp = client.get("/health")
     assert health_resp.status_code == 200
     assert health_resp.json()["status"] == "ok"
 
     kundli_resp = client.post(
         "/api/kundli",
+        headers=headers,
         json={
             "date_of_birth": "1995-07-22",
             "time_of_birth": "16:40:00",
@@ -164,9 +168,11 @@ def test_fastapi_endpoints() -> None:
     k_data = kundli_resp.json()
     assert len(k_data["houses"]) == 12
     assert len(k_data["planets"]) == 9
+    assert k_data["metadata"]["cached"] is False
 
     kundli_get = client.get(
         "/api/kundli",
+        headers=headers,
         params={
             "date_of_birth": "1995-07-22",
             "time_of_birth": "16:40:00",
@@ -180,6 +186,7 @@ def test_fastapi_endpoints() -> None:
 
     panchang_resp = client.post(
         "/api/panchang",
+        headers=headers,
         json={
             "date": "2026-04-14",
             "latitude": 28.6139,
@@ -193,6 +200,7 @@ def test_fastapi_endpoints() -> None:
 
     match_resp = client.post(
         "/api/matchmaking",
+        headers=headers,
         json={
             "bride": {
                 "date_of_birth": "1996-02-10",

@@ -2,13 +2,43 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import jwt
 from fastapi.testclient import TestClient
 
-from app.main import app
+_tmp_dir = tempfile.mkdtemp(prefix="vedic_astro_verify_")
+os.environ["DATABASE_URL"] = f"sqlite:///{(Path(_tmp_dir) / 'verify.db').as_posix()}"
+os.environ["SUPABASE_JWT_SECRET"] = "verify-astrology-secret-key-at-least-32-bytes"
+os.environ["JWT_SECRET"] = "verify-astrology-secret-key-at-least-32-bytes"
+
+from app.db.database import init_db  # noqa: E402
+from app.main import app  # noqa: E402
+
+
+def _auth_headers(user_id: str = "verify_astro_user") -> dict[str, str]:
+    now = datetime.now(timezone.utc)
+    token = jwt.encode(
+        {
+            "sub": user_id,
+            "role": "authenticated",
+            "aud": "authenticated",
+            "iat": int(now.timestamp()),
+            "exp": int((now + timedelta(hours=1)).timestamp()),
+        },
+        os.environ["SUPABASE_JWT_SECRET"],
+        algorithm="HS256",
+    )
+    return {"Authorization": f"Bearer {token}"}
 
 
 def main() -> None:
+    init_db()
     client = TestClient(app)
+    headers = _auth_headers()
 
     print("=== 1. Verifying /api/kundli ===")
     kundli_payload = {
@@ -18,7 +48,7 @@ def main() -> None:
         "longitude": 77.2090,
         "timezone": "Asia/Kolkata",
     }
-    r_kundli = client.post("/api/kundli", json=kundli_payload)
+    r_kundli = client.post("/api/kundli", headers=headers, json=kundli_payload)
     assert r_kundli.status_code == 200, r_kundli.text
     k = r_kundli.json()
 
@@ -36,9 +66,7 @@ def main() -> None:
             f"{p['nakshatra']['name']} (Pada {p['nakshatra']['pada']}){retro}"
         )
     bal = k["vimshottari_dasha"]["balance_at_birth"]
-    print(
-        f"Dasha Bal: {bal['lord']} ({bal['years']}y {bal['months']}m {bal['days']}d)"
-    )
+    print(f"Dasha Bal: {bal['lord']} ({bal['years']}y {bal['months']}m {bal['days']}d)")
 
     print("\n=== 2. Verifying /api/panchang ===")
     panchang_payload = {
@@ -48,7 +76,7 @@ def main() -> None:
         "longitude": 77.2090,
         "timezone": "Asia/Kolkata",
     }
-    r_panchang = client.post("/api/panchang", json=panchang_payload)
+    r_panchang = client.post("/api/panchang", headers=headers, json=panchang_payload)
     assert r_panchang.status_code == 200, r_panchang.text
     p = r_panchang.json()
     print(f"Vara     : {p['vara']['sanskrit']} ({p['vara']['english']})")
@@ -77,7 +105,7 @@ def main() -> None:
             "timezone": "Asia/Kolkata",
         },
     }
-    r_match = client.post("/api/matchmaking", json=match_payload)
+    r_match = client.post("/api/matchmaking", headers=headers, json=match_payload)
     assert r_match.status_code == 200, r_match.text
     m = r_match.json()
     print(f"Total Gun Milan: {m['total_points']} / {m['max_points']} ({m['percentage']}%) -> {m['verdict']}")

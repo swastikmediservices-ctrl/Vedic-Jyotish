@@ -1,17 +1,27 @@
-"""FastAPI endpoints for Kundli, Panchang, Matchmaking, AI Astrologer Chat, and Daily Insight."""
+"""FastAPI endpoints protected by JWTAuthMiddleware."""
 
 from __future__ import annotations
 
 from datetime import date, time
-from typing import Any, Dict, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
+from sqlalchemy.orm import Session
 
-from app.core.kundli import generate_kundli
+from app.core.auth import AuthenticatedUser, get_current_user
 from app.core.matchmaking import evaluate_matchmaking
 from app.core.panchang import generate_panchang
+from app.db.database import get_db
+from app.db.repository import (
+    ensure_user,
+    get_or_compute_user_kundli,
+    get_recent_chat_messages,
+    list_user_remedies,
+    update_remedy_status,
+)
 from app.schemas import (
+    ChatMessageResponse,
     ChatRequest,
     ChatResponse,
     DailyInsightRequest,
@@ -22,23 +32,32 @@ from app.schemas import (
     MatchmakingResponse,
     PanchangRequest,
     PanchangResponse,
+    RemedyItemResponse,
+    RemedyUpdateRequest,
 )
 from app.services.ai_astrologer import (
     GeminiNotConfiguredError,
     MissingBirthDetailsError,
     generate_astrologer_chat,
     generate_daily_insight,
+    prepare_chat_session,
     stream_astrologer_chat,
-    validate_chat_prerequisites,
 )
 
 router = APIRouter(prefix="/api", tags=["Vedic Astrology"])
 
 
 @router.post("/kundli", response_model=KundliResponse)
-def post_kundli(payload: KundliRequest) -> KundliResponse:
-    """Compute Vedic Kundli (Lagna, 12 houses, 9 Grahas, Vimshottari Dasha)."""
-    result = generate_kundli(
+def post_kundli(
+    payload: KundliRequest,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> KundliResponse:
+    """Compute (or return DB-cached) Vedic Kundli for the authenticated user."""
+    user = ensure_user(db, current_user)
+    result, from_cache = get_or_compute_user_kundli(
+        db=db,
+        user=user,
         birth_date=payload.date_of_birth,
         birth_time=payload.time_of_birth,
         latitude=payload.latitude,
@@ -48,8 +67,13 @@ def post_kundli(payload: KundliRequest) -> KundliResponse:
         house_system=payload.house_system,
         use_true_node=payload.use_true_node,
         reference_datetime=payload.reference_datetime,
+        force_recalculate=payload.force_recalculate,
     )
-    return KundliResponse(**result)
+    result_copy = dict(result)
+    meta_copy = dict(result_copy.get("metadata", {}))
+    meta_copy["cached"] = from_cache
+    result_copy["metadata"] = meta_copy
+    return KundliResponse(**result_copy)
 
 
 @router.get("/kundli", response_model=KundliResponse)
@@ -64,6 +88,9 @@ def get_kundli(
         default="whole_sign"
     ),
     use_true_node: bool = Query(default=False),
+    force_recalculate: bool = Query(default=False),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> KundliResponse:
     """GET variant of /api/kundli for convenience."""
     req = KundliRequest(
@@ -75,12 +102,16 @@ def get_kundli(
         timezone_offset=timezone_offset,
         house_system=house_system,
         use_true_node=use_true_node,
+        force_recalculate=force_recalculate,
     )
-    return post_kundli(req)
+    return post_kundli(req, current_user=current_user, db=db)
 
 
 @router.post("/panchang", response_model=PanchangResponse)
-def post_panchang(payload: PanchangRequest) -> PanchangResponse:
+def post_panchang(
+    payload: PanchangRequest,
+    _current_user: AuthenticatedUser = Depends(get_current_user),
+) -> PanchangResponse:
     """Compute daily Vedic Panchang (Vara, Tithi, Nakshatra, Yoga, Karana)."""
     result = generate_panchang(
         target_date=payload.date,
@@ -101,6 +132,7 @@ def get_panchang(
     longitude: float = Query(..., ge=-180.0, le=180.0),
     timezone: Optional[str] = Query(default=None),
     timezone_offset: Optional[float] = Query(default=None, ge=-12.0, le=14.0),
+    _current_user: AuthenticatedUser = Depends(get_current_user),
 ) -> PanchangResponse:
     """GET variant of /api/panchang for convenience."""
     req = PanchangRequest(
@@ -111,11 +143,14 @@ def get_panchang(
         timezone=timezone,
         timezone_offset=timezone_offset,
     )
-    return post_panchang(req)
+    return post_panchang(req, _current_user=_current_user)
 
 
 @router.post("/matchmaking", response_model=MatchmakingResponse)
-def post_matchmaking(payload: MatchmakingRequest) -> MatchmakingResponse:
+def post_matchmaking(
+    payload: MatchmakingRequest,
+    _current_user: AuthenticatedUser = Depends(get_current_user),
+) -> MatchmakingResponse:
     """Compute Ashtakoota Gun Milan (36 points) between two birth charts."""
     bride_args = {
         "birth_date": payload.bride.date_of_birth,
@@ -146,19 +181,34 @@ def post_matchmaking(payload: MatchmakingRequest) -> MatchmakingResponse:
         }
     },
 )
-def post_chat(payload: ChatRequest) -> Any:
-    """AI Vedic Astrologer chat grounded in the user's Kundli and today's Panchang."""
+def post_chat(
+    payload: ChatRequest,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Any:
+    """AI Vedic Astrologer chat with DB conversation memory (last 10 messages) and remedy extraction."""
+    if payload.user_id and payload.user_id != current_user.id:
+        raise HTTPException(
+            status_code=403,
+            detail="user_id in request body does not match authenticated token subject.",
+        )
+
     bd_dict: Optional[Dict[str, Any]] = (
         payload.birth_details.model_dump() if payload.birth_details is not None else None
     )
-    history = (
+    explicit_history = (
         [turn.model_dump() for turn in payload.chat_history]
         if payload.chat_history is not None
         else None
     )
 
     try:
-        client = validate_chat_prerequisites(user_id=payload.user_id, birth_details=bd_dict)
+        prepared = prepare_chat_session(
+            db=db,
+            auth_user=current_user,
+            birth_details=bd_dict,
+            explicit_chat_history=explicit_history,
+        )
     except GeminiNotConfiguredError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except MissingBirthDetailsError as exc:
@@ -167,11 +217,9 @@ def post_chat(payload: ChatRequest) -> Any:
     if not payload.stream:
         try:
             result = generate_astrologer_chat(
-                user_id=payload.user_id,
+                db=db,
+                prepared=prepared,
                 message=payload.message,
-                birth_details=bd_dict,
-                chat_history=history,
-                client=client,
             )
             return ChatResponse(**result)
         except Exception as exc:
@@ -179,11 +227,9 @@ def post_chat(payload: ChatRequest) -> Any:
 
     return StreamingResponse(
         stream_astrologer_chat(
-            user_id=payload.user_id,
+            db=db,
+            prepared=prepared,
             message=payload.message,
-            birth_details=bd_dict,
-            chat_history=history,
-            client=client,
         ),
         media_type="text/event-stream",
         headers={
@@ -194,8 +240,77 @@ def post_chat(payload: ChatRequest) -> Any:
     )
 
 
+@router.get("/chat/history", response_model=List[ChatMessageResponse])
+def get_chat_history(
+    limit: int = Query(default=20, ge=1, le=100),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> List[ChatMessageResponse]:
+    """Fetch recent persisted chat messages for the authenticated user."""
+    ensure_user(db, current_user)
+    rows = get_recent_chat_messages(db=db, user_id=current_user.id, limit=limit)
+    return [
+        ChatMessageResponse(
+            id=row.id,
+            role=row.role,  # type: ignore[arg-type]
+            content=row.content,
+            created_at=row.created_at,
+        )
+        for row in rows
+    ]
+
+
+@router.get("/remedies", response_model=List[RemedyItemResponse])
+def get_remedies(
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> List[RemedyItemResponse]:
+    """List Vedic remedies extracted from AI Astrologer conversations for the user."""
+    ensure_user(db, current_user)
+    rows = list_user_remedies(db=db, user_id=current_user.id)
+    return [
+        RemedyItemResponse(
+            id=r.id,
+            title=r.title,
+            description=r.description,
+            is_completed=r.is_completed,
+            created_at=r.created_at,
+        )
+        for r in rows
+    ]
+
+
+@router.patch("/remedies/{remedy_id}", response_model=RemedyItemResponse)
+def patch_remedy(
+    remedy_id: int,
+    payload: RemedyUpdateRequest,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> RemedyItemResponse:
+    """Mark a saved Vedic remedy as completed or incomplete."""
+    ensure_user(db, current_user)
+    updated = update_remedy_status(
+        db=db,
+        user_id=current_user.id,
+        remedy_id=remedy_id,
+        is_completed=payload.is_completed,
+    )
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Remedy not found.")
+    return RemedyItemResponse(
+        id=updated.id,
+        title=updated.title,
+        description=updated.description,
+        is_completed=updated.is_completed,
+        created_at=updated.created_at,
+    )
+
+
 @router.post("/daily-insight", response_model=DailyInsightResponse)
-def post_daily_insight(payload: DailyInsightRequest) -> DailyInsightResponse:
+def post_daily_insight(
+    payload: DailyInsightRequest,
+    _current_user: AuthenticatedUser = Depends(get_current_user),
+) -> DailyInsightResponse:
     """Generate a personalized daily horoscope, lucky colour, and lucky number."""
     try:
         result = generate_daily_insight(
