@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from sqlalchemy import desc, select
@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.core.auth import AuthenticatedUser
 from app.core.kundli import generate_kundli
-from app.db.models import ChatMessage, Remedy, User
+from app.db.models import ChatMessage, PaymentOrder, Remedy, User
 
 
 def compute_kundli_fingerprint(
@@ -237,3 +237,125 @@ def update_remedy_status(
     db.commit()
     db.refresh(remedy)
     return remedy
+
+
+def _normalize_utc(dt: Optional[datetime]) -> Optional[datetime]:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def has_active_unlimited_plan(user: User, now: Optional[datetime] = None) -> bool:
+    """Return True if the user holds an unexpired time-based pass."""
+    expires_at = _normalize_utc(user.plan_expires_at)
+    if expires_at is None:
+        return False
+    ref = now or datetime.now(timezone.utc)
+    return expires_at > ref
+
+
+def has_chat_access(user: User, now: Optional[datetime] = None) -> bool:
+    """Return True if user has free/purchased credits or an active unlimited pass."""
+    return has_active_unlimited_plan(user, now=now) or user.free_credits > 0
+
+
+def deduct_chat_credit(db: Session, user: User, now: Optional[datetime] = None) -> User:
+    """Deduct 1 chat credit unless user has an active unlimited pass."""
+    if has_active_unlimited_plan(user, now=now):
+        return user
+    if user.free_credits > 0:
+        user.free_credits -= 1
+        db.add(user)
+        db.commit()
+        db.refresh(user)
+    return user
+
+
+def get_billing_status(user: User, now: Optional[datetime] = None) -> Dict[str, Any]:
+    """Return transparent plan and remaining credit summary for a user."""
+    ref = now or datetime.now(timezone.utc)
+    active_unlimited = has_active_unlimited_plan(user, now=ref)
+    expires = _normalize_utc(user.plan_expires_at)
+    return {
+        "user_id": user.id,
+        "free_credits": user.free_credits,
+        "plan_name": user.plan_name if (active_unlimited or user.plan_name != "monthly_30d") else "free",
+        "plan_expires_at": expires.isoformat() if expires else None,
+        "has_active_unlimited_plan": active_unlimited,
+        "auto_mandate_enabled": False,
+    }
+
+
+def create_payment_order_record(
+    db: Session,
+    user_id: str,
+    razorpay_order_id: str,
+    plan_id: str,
+    amount_paise: int,
+    currency: str,
+    credits_granted: int,
+    duration_days: int,
+) -> PaymentOrder:
+    """Persist a newly created Razorpay order."""
+    order = PaymentOrder(
+        user_id=user_id,
+        razorpay_order_id=razorpay_order_id,
+        plan_id=plan_id,
+        amount_paise=amount_paise,
+        currency=currency,
+        credits_granted=credits_granted,
+        duration_days=duration_days,
+        status="created",
+    )
+    db.add(order)
+    db.commit()
+    db.refresh(order)
+    return order
+
+
+def fulfill_payment_order(
+    db: Session,
+    razorpay_order_id: str,
+    razorpay_payment_id: str,
+) -> Tuple[Optional[PaymentOrder], bool]:
+    """Idempotently mark order paid and grant credits or 30-day pass to the user.
+
+    Returns (order_or_none, newly_fulfilled).
+    """
+    order = db.scalar(
+        select(PaymentOrder).where(PaymentOrder.razorpay_order_id == razorpay_order_id)
+    )
+    if order is None:
+        return None, False
+
+    if order.status == "paid":
+        return order, False
+
+    user = db.get(User, order.user_id)
+    if user is None:
+        return None, False
+
+    now = datetime.now(timezone.utc)
+    order.status = "paid"
+    order.razorpay_payment_id = razorpay_payment_id
+    order.paid_at = now
+
+    if order.credits_granted > 0:
+        user.free_credits += order.credits_granted
+        if not has_active_unlimited_plan(user, now=now):
+            user.plan_name = order.plan_id
+
+    if order.duration_days > 0:
+        current_exp = _normalize_utc(user.plan_expires_at)
+        base = current_exp if (current_exp and current_exp > now) else now
+        user.plan_expires_at = base + timedelta(days=order.duration_days)
+        user.plan_name = order.plan_id
+
+    db.add(order)
+    db.add(user)
+    db.commit()
+    db.refresh(order)
+    db.refresh(user)
+    return order, True

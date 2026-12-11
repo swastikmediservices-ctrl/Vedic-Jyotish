@@ -335,6 +335,12 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
                     const SizedBox(height: 16),
                   ],
                   if (_step == 0) _buildLoginCard(theme) else _buildBirthDetailsCard(theme),
+                  const SizedBox(height: 14),
+                  Text(
+                    'For spiritual reflection & entertainment purposes only. Not medical, legal, or financial advice.',
+                    textAlign: TextAlign.center,
+                    style: theme.textTheme.labelSmall,
+                  ),
                 ],
               ),
             ),

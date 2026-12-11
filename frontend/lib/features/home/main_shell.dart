@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/theme/app_theme.dart';
 import '../../providers/app_providers.dart';
+import '../billing/plans_sheet.dart';
 import '../chat/chat_tab.dart';
 import '../daily/daily_home_tab.dart';
 import '../kundli/kundli_remedies_tab.dart';
@@ -16,6 +17,7 @@ class MainShell extends ConsumerWidget {
     final tabIndex = ref.watch(activeTabIndexProvider);
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final session = ref.watch(sessionProvider);
+    final billingAsync = ref.watch(billingStatusProvider);
 
     const titles = [
       'Jyotish Mitra AI',
@@ -29,13 +31,35 @@ class MainShell extends ConsumerWidget {
           children: [
             const Icon(Icons.auto_awesome, color: AppTheme.saffron, size: 22),
             const SizedBox(width: 8),
-            Text(
-              titles[tabIndex],
-              style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 18),
+            Expanded(
+              child: Text(
+                titles[tabIndex],
+                style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 18),
+                overflow: TextOverflow.ellipsis,
+              ),
             ),
           ],
         ),
         actions: [
+          billingAsync.when(
+            data: (status) => status == null
+                ? const SizedBox.shrink()
+                : Padding(
+                    padding: const EdgeInsets.only(right: 4),
+                    child: ActionChip(
+                      key: const Key('credits_badge'),
+                      avatar: const Icon(Icons.stars_rounded, size: 16, color: AppTheme.saffron),
+                      label: Text(
+                        status.badgeLabel,
+                        style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
+                      ),
+                      visualDensity: VisualDensity.compact,
+                      onPressed: () => showPlansBottomSheet(context),
+                    ),
+                  ),
+            loading: () => const SizedBox.shrink(),
+            error: (_, __) => const SizedBox.shrink(),
+          ),
           IconButton(
             tooltip: 'Toggle Light/Dark theme',
             onPressed: () => ref.read(themeModeProvider.notifier).toggle(),
@@ -44,7 +68,26 @@ class MainShell extends ConsumerWidget {
           PopupMenuButton<String>(
             tooltip: 'Account',
             onSelected: (value) async {
-              if (value == 'logout') {
+              if (value == 'plans') {
+                await showPlansBottomSheet(context);
+              } else if (value == 'disclaimer') {
+                if (!context.mounted) return;
+                showDialog<void>(
+                  context: context,
+                  builder: (ctx) => AlertDialog(
+                    title: const Text('Astrology Disclaimer'),
+                    content: const Text(
+                      'Vedic Astrology (Jyotish) readings, daily horoscopes, and AI guidance are for cultural, spiritual reflection, and entertainment purposes only. They do not constitute medical, legal, or financial advice.',
+                    ),
+                    actions: [
+                      TextButton(
+                        onPressed: () => Navigator.of(ctx).pop(),
+                        child: const Text('Close'),
+                      ),
+                    ],
+                  ),
+                );
+              } else if (value == 'logout') {
                 await ref.read(sessionProvider.notifier).logout();
               }
             },
@@ -57,6 +100,26 @@ class MainShell extends ConsumerWidget {
                 ),
               ),
               const PopupMenuDivider(),
+              const PopupMenuItem(
+                value: 'plans',
+                child: Row(
+                  children: [
+                    Icon(Icons.workspace_premium_outlined, size: 18),
+                    SizedBox(width: 8),
+                    Text('Plans & Credits'),
+                  ],
+                ),
+              ),
+              const PopupMenuItem(
+                value: 'disclaimer',
+                child: Row(
+                  children: [
+                    Icon(Icons.info_outline, size: 18),
+                    SizedBox(width: 8),
+                    Text('Astrology Disclaimer'),
+                  ],
+                ),
+              ),
               const PopupMenuItem(
                 value: 'logout',
                 child: Row(

@@ -178,17 +178,29 @@ class JWTAuthMiddleware:
         path = scope.get("path", "")
         method = scope.get("method", "").upper()
 
-        # Allow CORS preflight and non-/api/* endpoints (/health, /docs, /openapi.json)
-        if method == "OPTIONS" or not (
-            path.startswith(self.protected_prefix) or path == self.protected_prefix.rstrip("/")
-        ):
-            await self.app(scope, receive, send)
-            return
-
         headers = {
             k.decode("latin1").lower(): v.decode("latin1")
             for k, v in scope.get("headers", [])
         }
+
+        # Allow CORS preflight, non-/api/* endpoints, public billing catalog,
+        # and server-to-server Razorpay webhooks carrying X-Razorpay-Signature.
+        is_razorpay_webhook = (
+            path == "/api/payments/verify-webhook"
+            and method == "POST"
+            and "x-razorpay-signature" in headers
+        )
+        is_public_billing_catalog = path == "/api/billing/plans" and method == "GET"
+
+        if (
+            method == "OPTIONS"
+            or is_razorpay_webhook
+            or is_public_billing_catalog
+            or not (path.startswith(self.protected_prefix) or path == self.protected_prefix.rstrip("/"))
+        ):
+            await self.app(scope, receive, send)
+            return
+
         auth_header = headers.get("authorization", "")
 
         if not auth_header.startswith("Bearer "):

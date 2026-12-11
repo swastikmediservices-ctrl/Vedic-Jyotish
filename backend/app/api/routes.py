@@ -1,31 +1,39 @@
-"""FastAPI endpoints protected by JWTAuthMiddleware."""
+"""FastAPI endpoints protected by JWTAuthMiddleware, credit enforcement, and SlowAPI rate limits."""
 
-from __future__ import annotations
-
-from datetime import date, time
 import json
+from datetime import date, time
 from typing import Any, Dict, List, Literal, Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
+from app.config import get_chat_rate_limit
 from app.core.auth import AuthenticatedUser, get_current_user
 from app.core.matchmaking import evaluate_matchmaking
 from app.core.panchang import generate_panchang
+from app.core.rate_limit import limiter
 from app.db.database import get_db
+from app.db.models import User
 from app.db.repository import (
+    create_payment_order_record,
     ensure_user,
+    fulfill_payment_order,
+    get_billing_status,
     get_or_compute_user_kundli,
     get_recent_chat_messages,
     list_user_remedies,
     update_remedy_status,
 )
 from app.schemas import (
+    BillingPlanResponse,
+    BillingStatusResponse,
     BirthDetails,
     ChatMessageResponse,
     ChatRequest,
     ChatResponse,
+    CreateOrderRequest,
+    CreateOrderResponse,
     DailyInsightRequest,
     DailyInsightResponse,
     KundliRequest,
@@ -36,16 +44,27 @@ from app.schemas import (
     PanchangResponse,
     RemedyItemResponse,
     RemedyUpdateRequest,
+    VerifyPaymentResponse,
+    VerifyWebhookPayload,
     VoiceChatResponse,
 )
 from app.services.ai_astrologer import (
     GeminiNotConfiguredError,
+    InsufficientCreditsError,
     MissingBirthDetailsError,
     generate_astrologer_chat,
     generate_daily_insight,
     prepare_chat_session,
     run_voice_chat,
     stream_astrologer_chat,
+)
+from app.services.payments import (
+    InvalidPaymentSignatureError,
+    PaymentConfigurationError,
+    create_razorpay_order,
+    list_billing_plans,
+    verify_razorpay_payment_signature,
+    verify_razorpay_webhook_signature,
 )
 
 router = APIRouter(prefix="/api", tags=["Vedic Astrology"])
@@ -182,15 +201,20 @@ def post_matchmaking(
     responses={
         200: {
             "description": "Server-Sent Events stream (text/event-stream) when stream=True, or JSON when stream=False."
-        }
+        },
+        402: {"description": "Free chat credits exhausted; purchase pack or pass."},
+        429: {"description": "Rate limit exceeded."},
     },
 )
+@limiter.limit(get_chat_rate_limit)
 def post_chat(
+    request: Request,
+    response: Response,
     payload: ChatRequest,
     current_user: AuthenticatedUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Any:
-    """AI Vedic Astrologer chat with DB conversation memory (last 10 messages) and remedy extraction."""
+    """AI Vedic Astrologer chat with credit checks, SlowAPI rate limiting, and DB memory."""
     if payload.user_id and payload.user_id != current_user.id:
         raise HTTPException(
             status_code=403,
@@ -215,6 +239,15 @@ def post_chat(
         )
     except GeminiNotConfiguredError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except InsufficientCreditsError as exc:
+        raise HTTPException(
+            status_code=402,
+            detail={
+                "message": str(exc),
+                "free_credits": 0,
+                "upgrade_url": "/api/billing/plans",
+            },
+        ) from exc
     except MissingBirthDetailsError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -251,7 +284,10 @@ def post_chat(
 
 
 @router.post("/voice-chat", response_model=VoiceChatResponse)
+@limiter.limit(get_chat_rate_limit)
 async def post_voice_chat(
+    request: Request,
+    response: Response,
     audio_file: Optional[UploadFile] = File(default=None),
     message: Optional[str] = Form(default=None),
     input_language: str = Form(default="auto"),
@@ -305,9 +341,16 @@ async def post_voice_chat(
         return VoiceChatResponse(**result)
     except GeminiNotConfiguredError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    except MissingBirthDetailsError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except ValueError as exc:
+    except InsufficientCreditsError as exc:
+        raise HTTPException(
+            status_code=402,
+            detail={
+                "message": str(exc),
+                "free_credits": 0,
+                "upgrade_url": "/api/billing/plans",
+            },
+        ) from exc
+    except (MissingBirthDetailsError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Voice chat processing error: {exc}") from exc
@@ -396,3 +439,136 @@ def post_daily_insight(
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Gemini API error: {exc}") from exc
+
+
+# --- Transparent Billing & Razorpay Payment Endpoints ---
+
+
+@router.get("/billing/plans", response_model=List[BillingPlanResponse])
+def get_billing_plans() -> List[BillingPlanResponse]:
+    """List transparent one-time question packs and 30-day pass (no auto-mandates)."""
+    return [BillingPlanResponse(**plan) for plan in list_billing_plans()]
+
+
+@router.get("/billing/status", response_model=BillingStatusResponse)
+def get_user_billing_status(
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> BillingStatusResponse:
+    """Return remaining credits and current plan status for the authenticated user."""
+    user = ensure_user(db, current_user)
+    return BillingStatusResponse(**get_billing_status(user))
+
+
+@router.post("/payments/create-order", response_model=CreateOrderResponse)
+def post_create_order(
+    payload: CreateOrderRequest,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> CreateOrderResponse:
+    """Create a one-time Razorpay order (UPI/Card) for a question pack or 30-day pass."""
+    user = ensure_user(db, current_user)
+    try:
+        order = create_razorpay_order(user_id=user.id, plan_id=payload.plan_id)
+    except PaymentConfigurationError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Razorpay order creation failed: {exc}") from exc
+
+    plan = order["plan"]
+    create_payment_order_record(
+        db=db,
+        user_id=user.id,
+        razorpay_order_id=order["order_id"],
+        plan_id=plan["plan_id"],
+        amount_paise=order["amount_paise"],
+        currency=order["currency"],
+        credits_granted=plan["credits_granted"],
+        duration_days=plan["duration_days"],
+    )
+    return CreateOrderResponse(
+        order_id=order["order_id"],
+        amount_paise=order["amount_paise"],
+        currency=order["currency"],
+        razorpay_key_id=order["razorpay_key_id"],
+        plan=BillingPlanResponse(**plan),
+        auto_mandate=False,
+    )
+
+
+@router.post("/payments/verify-webhook", response_model=VerifyPaymentResponse)
+async def post_verify_webhook(
+    request: Request,
+    db: Session = Depends(get_db),
+) -> VerifyPaymentResponse:
+    """Verify Razorpay webhook (X-Razorpay-Signature) or signed checkout payment and credit user."""
+    raw_body = await request.body()
+    webhook_sig = request.headers.get("x-razorpay-signature", "").strip()
+
+    if webhook_sig:
+        try:
+            verify_razorpay_webhook_signature(raw_body=raw_body, signature_header=webhook_sig)
+        except PaymentConfigurationError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except InvalidPaymentSignatureError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        try:
+            event_body = json.loads(raw_body.decode("utf-8"))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON webhook body.") from exc
+
+        event_name = str(event_body.get("event", ""))
+        if event_name not in {"payment.captured", "order.paid"}:
+            return VerifyPaymentResponse(status="ignored", order_id="")
+
+        payment_entity = (
+            event_body.get("payload", {}).get("payment", {}).get("entity", {})
+        )
+        order_entity = event_body.get("payload", {}).get("order", {}).get("entity", {})
+        order_id = str(payment_entity.get("order_id") or order_entity.get("id") or "")
+        payment_id = str(payment_entity.get("id") or "")
+        if not order_id or not payment_id:
+            raise HTTPException(status_code=400, detail="Webhook missing order_id or payment_id.")
+    else:
+        # Authenticated client-side checkout signature verification
+        auth_user = getattr(request.state, "user", None)
+        if auth_user is None:
+            raise HTTPException(status_code=401, detail="Authentication required.")
+        try:
+            parsed = VerifyWebhookPayload.model_validate_json(raw_body)
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"Invalid verification payload: {exc}") from exc
+
+        try:
+            verify_razorpay_payment_signature(
+                razorpay_order_id=parsed.razorpay_order_id,
+                razorpay_payment_id=parsed.razorpay_payment_id,
+                razorpay_signature=parsed.razorpay_signature,
+            )
+        except PaymentConfigurationError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except InvalidPaymentSignatureError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        order_id = parsed.razorpay_order_id
+        payment_id = parsed.razorpay_payment_id
+
+    order, newly_fulfilled = fulfill_payment_order(
+        db=db,
+        razorpay_order_id=order_id,
+        razorpay_payment_id=payment_id,
+    )
+    if order is None:
+        raise HTTPException(status_code=404, detail=f"Payment order '{order_id}' not found.")
+
+    user = db.get(User, order.user_id)
+    billing_status = BillingStatusResponse(**get_billing_status(user)) if user else None
+    return VerifyPaymentResponse(
+        status="fulfilled" if newly_fulfilled else "already_processed",
+        order_id=order.razorpay_order_id,
+        plan_id=order.plan_id,
+        billing_status=billing_status,
+    )

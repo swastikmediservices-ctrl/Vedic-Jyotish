@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:dio/dio.dart';
 
 import '../core/network/sse_client.dart';
+import '../models/billing_model.dart';
 import '../models/chat_message.dart';
 import '../models/daily_insight_model.dart';
 import '../models/kundli_model.dart';
@@ -154,5 +155,27 @@ class AstrologyApiService {
       data: {'is_completed': isCompleted},
     );
     return RemedyItem.fromJson(response.data ?? const {});
+  }
+
+  Future<List<BillingPlan>> fetchBillingPlans() async {
+    final response = await _dio.get<List<dynamic>>('/api/billing/plans');
+    final raw = response.data ?? const [];
+    return raw
+        .whereType<Map>()
+        .map((e) => BillingPlan.fromJson(Map<String, dynamic>.from(e)))
+        .toList();
+  }
+
+  Future<BillingStatus> fetchBillingStatus() async {
+    final response = await _dio.get<Map<String, dynamic>>('/api/billing/status');
+    return BillingStatus.fromJson(response.data ?? const {});
+  }
+
+  Future<RazorpayOrderPayload> createRazorpayOrder(String planId) async {
+    final response = await _dio.post<Map<String, dynamic>>(
+      '/api/payments/create-order',
+      data: {'plan_id': planId},
+    );
+    return RazorpayOrderPayload.fromJson(response.data ?? const {});
   }
 }

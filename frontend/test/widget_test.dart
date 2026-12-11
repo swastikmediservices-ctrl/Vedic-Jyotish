@@ -10,6 +10,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:vedic_jyotish_app/app.dart';
 import 'package:vedic_jyotish_app/core/network/sse_client.dart';
+import 'package:vedic_jyotish_app/models/billing_model.dart';
 import 'package:vedic_jyotish_app/models/chat_message.dart';
 import 'package:vedic_jyotish_app/models/daily_insight_model.dart';
 import 'package:vedic_jyotish_app/models/kundli_model.dart';
@@ -247,6 +248,15 @@ void main() {
       ),
     ).thenAnswer((_) async => _sampleInsight());
     when(() => mockApi.fetchRemedies()).thenAnswer((_) async => []);
+    when(() => mockApi.fetchBillingStatus()).thenAnswer(
+      (_) async => const BillingStatus(
+        userId: 'u_onboard',
+        freeCredits: 5,
+        planName: 'free',
+        hasActiveUnlimitedPlan: false,
+      ),
+    );
+    when(() => mockApi.fetchBillingPlans()).thenAnswer((_) async => const []);
 
     await tester.pumpWidget(
       ProviderScope(
@@ -350,6 +360,29 @@ void main() {
         ),
       ],
     );
+    when(() => mockApi.fetchBillingStatus()).thenAnswer(
+      (_) async => const BillingStatus(
+        userId: 'u_1',
+        freeCredits: 5,
+        planName: 'free',
+        hasActiveUnlimitedPlan: false,
+      ),
+    );
+    when(() => mockApi.fetchBillingPlans()).thenAnswer(
+      (_) async => const [
+        BillingPlan(
+          planId: 'pack_25',
+          title: '25 AI Consultation Pack',
+          description: 'One-time pack of 25 AI messages. No auto-renewal.',
+          amountPaise: 9900,
+          displayPrice: '₹99',
+          currency: 'INR',
+          creditsGranted: 25,
+          durationDays: 0,
+          autoMandate: false,
+        ),
+      ],
+    );
     when(() => mockApi.toggleRemedy(remedyId: 1, isCompleted: true)).thenAnswer(
       (_) async => const RemedyItem(
         id: 1,
@@ -420,10 +453,12 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 200));
 
-    // Language dropdowns + Talking Avatar present on Tab 1
+    // Language dropdowns + Talking Avatar + 5 Credits badge present on Tab 1
     expect(find.byKey(const Key('input_language_dropdown')), findsOneWidget);
     expect(find.byKey(const Key('output_language_dropdown')), findsOneWidget);
     expect(find.byKey(const Key('talking_avatar_painter')), findsOneWidget);
+    expect(find.byKey(const Key('credits_badge')), findsOneWidget);
+    expect(find.text('5 Credits'), findsOneWidget);
 
     // Tap Mic to start recording -> Tap Mic again to stop & send to /api/voice-chat
     await tester.tap(find.byKey(const Key('voice_mic_btn')));

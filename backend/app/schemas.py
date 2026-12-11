@@ -220,6 +220,8 @@ class ChatResponse(BaseModel):
     output_language: str = "auto"
     chart_loaded_from_cache: bool
     history_messages_loaded: int = 0
+    remaining_credits: Optional[int] = None
+    plan_name: Optional[str] = None
     saved_remedies: List[RemedyItemResponse] = Field(default_factory=list)
     astrological_summary: Dict[str, Any]
     audio_base64: Optional[str] = None
@@ -240,6 +242,8 @@ class VoiceChatResponse(BaseModel):
     model: str
     chart_loaded_from_cache: bool
     history_messages_loaded: int = 0
+    remaining_credits: Optional[int] = None
+    plan_name: Optional[str] = None
     saved_remedies: List[RemedyItemResponse] = Field(default_factory=list)
     astrological_summary: Dict[str, Any]
     audio_base64: Optional[str] = None
@@ -247,6 +251,65 @@ class VoiceChatResponse(BaseModel):
     visemes: List[VisemeCueResponse] = Field(default_factory=list)
     tts_provider: str = "none"
     tts_available: bool = False
+
+
+class BillingPlanResponse(BaseModel):
+    """Transparent one-time plan option (no hidden auto-mandates)."""
+
+    plan_id: str
+    title: str
+    description: str
+    amount_paise: int
+    display_price: str
+    currency: str
+    credits_granted: int
+    duration_days: int
+    auto_mandate: bool
+
+
+class BillingStatusResponse(BaseModel):
+    """Current user's remaining free/paid credits and active plan status."""
+
+    user_id: str
+    free_credits: int
+    plan_name: str
+    plan_expires_at: Optional[str] = None
+    has_active_unlimited_plan: bool
+    auto_mandate_enabled: bool = False
+
+
+class CreateOrderRequest(BaseModel):
+    """Request payload for /api/payments/create-order."""
+
+    plan_id: Literal["pack_25", "monthly_30d"]
+
+
+class CreateOrderResponse(BaseModel):
+    """Razorpay order payload returned to client checkout."""
+
+    order_id: str
+    amount_paise: int
+    currency: str
+    razorpay_key_id: str
+    plan: BillingPlanResponse
+    auto_mandate: bool = False
+
+
+class VerifyWebhookPayload(BaseModel):
+    """Optional client-side payment verification payload when not sent as Razorpay server webhook."""
+
+    razorpay_order_id: str
+    razorpay_payment_id: str
+    razorpay_signature: str
+
+
+class VerifyPaymentResponse(BaseModel):
+    """Result of /api/payments/verify-webhook."""
+
+    status: str
+    order_id: str
+    plan_id: Optional[str] = None
+    billing_status: Optional[BillingStatusResponse] = None
 
 
 class DailyInsightRequest(BaseModel):

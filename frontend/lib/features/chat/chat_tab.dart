@@ -5,6 +5,7 @@ import '../../../core/theme/app_theme.dart';
 import '../../../models/chat_message.dart';
 import '../../../models/voice_chat_model.dart';
 import '../../../providers/app_providers.dart';
+import '../billing/plans_sheet.dart';
 import 'widgets/talking_avatar.dart';
 
 /// Tab 1: Reva-inspired streaming AI Vedic Astrologer chat with multilingual
@@ -135,6 +136,11 @@ class _ChatTabState extends ConsumerState<ChatTab> {
           MaterialBanner(
             content: Text(chatState.errorMessage!, style: const TextStyle(fontSize: 12)),
             actions: [
+              if (chatState.needsUpgrade)
+                TextButton(
+                  onPressed: () => showPlansBottomSheet(context),
+                  child: const Text('View Plans'),
+                ),
               TextButton(
                 onPressed: () => ref.read(chatProvider.notifier).loadHistory(),
                 child: const Text('Retry'),

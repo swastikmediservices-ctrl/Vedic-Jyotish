@@ -51,6 +51,13 @@ class User(Base):
     )
     kundli_fingerprint: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
 
+    free_credits: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
+    plan_name: Mapped[str] = mapped_column(String(32), default="free", nullable=False)
+    plan_expires_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=_utcnow,
@@ -66,6 +73,11 @@ class User(Base):
         back_populates="user",
         cascade="all, delete-orphan",
         order_by="Remedy.created_at",
+    )
+    payment_orders: Mapped[List["PaymentOrder"]] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+        order_by="PaymentOrder.created_at",
     )
 
 
@@ -119,3 +131,33 @@ class Remedy(Base):
     )
 
     user: Mapped[User] = relationship(back_populates="remedies")
+
+
+class PaymentOrder(Base):
+    """Transparent one-time Razorpay order records (no hidden auto-mandates)."""
+
+    __tablename__ = "payment_orders"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(
+        String(128),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    razorpay_order_id: Mapped[str] = mapped_column(String(128), nullable=False, unique=True, index=True)
+    razorpay_payment_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    plan_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    amount_paise: Mapped[int] = mapped_column(Integer, nullable=False)
+    currency: Mapped[str] = mapped_column(String(8), default="INR", nullable=False)
+    credits_granted: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    duration_days: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="created", nullable=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=_utcnow,
+        nullable=False,
+    )
+    paid_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    user: Mapped[User] = relationship(back_populates="payment_orders")

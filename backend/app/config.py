@@ -78,3 +78,39 @@ def get_elevenlabs_api_key() -> str:
 def get_elevenlabs_voice_id() -> str:
     """Return ElevenLabs Voice ID for multilingual v2 TTS."""
     return os.getenv("ELEVENLABS_VOICE_ID", "21m00Tcm4TlvDq8ikWAM").strip() or "21m00Tcm4TlvDq8ikWAM"
+
+
+def get_razorpay_key_id() -> str:
+    """Return Razorpay Key ID."""
+    return os.getenv("RAZORPAY_KEY_ID", "").strip()
+
+
+def get_razorpay_key_secret() -> str:
+    """Return Razorpay Key Secret."""
+    return os.getenv("RAZORPAY_KEY_SECRET", "").strip()
+
+
+def get_razorpay_webhook_secret() -> str:
+    """Return Razorpay Webhook Secret for X-Razorpay-Signature verification."""
+    return os.getenv("RAZORPAY_WEBHOOK_SECRET", "").strip()
+
+
+def get_cors_origins() -> list[str]:
+    """Return allowed CORS origins from comma-separated CORS_ORIGINS env var."""
+    raw = os.getenv(
+        "CORS_ORIGINS",
+        "http://localhost:3000,http://127.0.0.1:3000,http://localhost:8080,http://127.0.0.1:8000",
+    ).strip()
+    if raw == "*":
+        return ["*"]
+    return [origin.strip() for origin in raw.split(",") if origin.strip()]
+
+
+def get_chat_rate_limit() -> str:
+    """Return slowapi rate limit string for /api/chat and /api/voice-chat."""
+    return os.getenv("CHAT_RATE_LIMIT", "15/minute").strip() or "15/minute"
+
+
+def get_log_level() -> str:
+    """Return logging level (INFO, DEBUG, WARNING, ERROR)."""
+    return os.getenv("LOG_LEVEL", "INFO").strip().upper() or "INFO"

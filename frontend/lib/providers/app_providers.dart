@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../core/config/app_config.dart';
 import '../core/network/dio_client.dart';
+import '../models/billing_model.dart';
 import '../models/chat_message.dart';
 import '../models/daily_insight_model.dart';
 import '../models/kundli_model.dart';
@@ -320,6 +321,19 @@ final dailyInsightProvider = FutureProvider<DailyInsightModel?>((ref) async {
   return api.fetchDailyInsight(birthDetails: session.birthDetails!, language: lang);
 });
 
+/// Transparent Billing Status & Plans providers.
+final billingStatusProvider = FutureProvider<BillingStatus?>((ref) async {
+  final session = ref.watch(sessionProvider);
+  if (session == null || !session.isOnboarded) return null;
+  final api = ref.watch(astrologyApiServiceProvider);
+  return api.fetchBillingStatus();
+});
+
+final billingPlansProvider = FutureProvider<List<BillingPlan>>((ref) async {
+  final api = ref.watch(astrologyApiServiceProvider);
+  return api.fetchBillingPlans();
+});
+
 /// Remedies checklist state notifier.
 final remediesProvider =
     StateNotifierProvider<RemediesNotifier, AsyncValue<List<RemedyItem>>>((ref) {
@@ -385,18 +399,21 @@ class ChatState {
     this.messages = const [],
     this.isLoadingHistory = false,
     this.isStreaming = false,
+    this.needsUpgrade = false,
     this.errorMessage,
   });
 
   final List<ChatMessageModel> messages;
   final bool isLoadingHistory;
   final bool isStreaming;
+  final bool needsUpgrade;
   final String? errorMessage;
 
   ChatState copyWith({
     List<ChatMessageModel>? messages,
     bool? isLoadingHistory,
     bool? isStreaming,
+    bool? needsUpgrade,
     String? errorMessage,
     bool clearError = false,
   }) {
@@ -404,6 +421,7 @@ class ChatState {
       messages: messages ?? this.messages,
       isLoadingHistory: isLoadingHistory ?? this.isLoadingHistory,
       isStreaming: isStreaming ?? this.isStreaming,
+      needsUpgrade: needsUpgrade ?? this.needsUpgrade,
       errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
     );
   }
@@ -530,7 +548,8 @@ class ChatNotifier extends StateNotifier<ChatState> {
       if (extractedRemedies.isNotEmpty) {
         _ref.read(remediesProvider.notifier).mergeNewRemedies(extractedRemedies);
       }
-      state = state.copyWith(isStreaming: false);
+      _ref.invalidate(billingStatusProvider);
+      state = state.copyWith(isStreaming: false, needsUpgrade: false);
 
       if (includeTts && audioBase64 != null && audioBase64.isNotEmpty) {
         await _ref.read(avatarSpeechProvider.notifier).speak(
@@ -542,16 +561,20 @@ class ChatNotifier extends StateNotifier<ChatState> {
             );
       }
     } catch (e) {
+      final is402 = e is DioException && e.response?.statusCode == 402;
       _updateAssistantBubble(
         aiMsgId,
         buffer.isEmpty
-            ? 'Unable to connect right now. Please check your server URL or API token.'
+            ? (is402
+                ? 'Your 5 free credits have been used. Tap "Plans" to unlock a one-time pack or 30-day pass.'
+                : 'Unable to connect right now. Please check your server URL or API token.')
             : buffer.toString(),
         isStreaming: false,
       );
       state = state.copyWith(
         isStreaming: false,
-        errorMessage: e.toString(),
+        needsUpgrade: is402,
+        errorMessage: is402 ? 'Free credits exhausted.' : e.toString(),
       );
     } finally {
       _activeCancelToken = null;
@@ -656,6 +679,7 @@ class ChatNotifier extends StateNotifier<ChatState> {
       if (result.savedRemedies.isNotEmpty) {
         _ref.read(remediesProvider.notifier).mergeNewRemedies(result.savedRemedies);
       }
+      _ref.invalidate(billingStatusProvider);
 
       if (result.audioBase64 != null && result.audioBase64!.isNotEmpty) {
         await avatarNotifier.speak(
@@ -668,9 +692,11 @@ class ChatNotifier extends StateNotifier<ChatState> {
       }
     } catch (e) {
       avatarNotifier.setTranscribing(false);
+      final is402 = e is DioException && e.response?.statusCode == 402;
       state = state.copyWith(
         isStreaming: false,
-        errorMessage: 'Voice chat failed: $e',
+        needsUpgrade: is402,
+        errorMessage: is402 ? 'Free credits exhausted.' : 'Voice chat failed: $e',
         messages: [
           for (final m in state.messages)
             if (m.id == userMsgId)

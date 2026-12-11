@@ -19,9 +19,12 @@ from app.core.kundli import generate_kundli
 from app.core.panchang import generate_panchang
 from app.db.models import User
 from app.db.repository import (
+    deduct_chat_credit,
     ensure_user,
+    get_billing_status,
     get_or_compute_user_kundli,
     get_recent_chat_messages,
+    has_chat_access,
     save_chat_message,
     save_remedies,
 )
@@ -34,6 +37,10 @@ class GeminiNotConfiguredError(RuntimeError):
 
 class MissingBirthDetailsError(ValueError):
     """Raised when a user has no cached Kundli/birth details and none were supplied."""
+
+
+class InsufficientCreditsError(PermissionError):
+    """Raised when user has exhausted free_credits and lacks an active unlimited plan."""
 
 
 class AudioTranscriptionOutput(BaseModel):
@@ -395,9 +402,14 @@ def prepare_chat_session(
     target_date: Optional[date] = None,
     client: Optional[genai.Client] = None,
 ) -> Dict[str, Any]:
-    """Validate prerequisites, load/cache Kundli, load last 10 DB messages, and compute Panchang."""
+    """Validate prerequisites, credits, load/cache Kundli, load last 10 DB messages, and compute Panchang."""
     gemini_client = _create_gemini_client(client)
     user = ensure_user(db, auth_user)
+    if not has_chat_access(user):
+        raise InsufficientCreditsError(
+            "Free chat credits exhausted (0 remaining). Purchase a one-time question pack "
+            "or 30-day pass to continue."
+        )
     kundli, loc, from_cache = _resolve_user_kundli_and_location(
         db=db,
         user=user,
@@ -535,6 +547,8 @@ def stream_astrologer_chat(
 
     full_text = "".join(chunks)
     save_chat_message(db=db, user_id=user.id, role="assistant", content=full_text)
+    updated_user = deduct_chat_credit(db=db, user=user)
+    billing = get_billing_status(updated_user)
 
     extracted = extract_remedies_from_reply(full_text, gemini_client=gemini_client)
     saved_remedies = save_remedies(db=db, user_id=user.id, remedies_data=extracted)
@@ -543,6 +557,8 @@ def stream_astrologer_chat(
         "full_text": full_text,
         "model": model_name,
         "output_language": output_language,
+        "remaining_credits": billing["free_credits"],
+        "plan_name": billing["plan_name"],
         "saved_remedies": [
             {
                 "id": r.id,
@@ -608,6 +624,8 @@ def generate_astrologer_chat(
     reply_text = getattr(response, "text", "") or ""
 
     save_chat_message(db=db, user_id=user.id, role="assistant", content=reply_text)
+    updated_user = deduct_chat_credit(db=db, user=user)
+    billing = get_billing_status(updated_user)
     extracted = extract_remedies_from_reply(reply_text, gemini_client=gemini_client)
     saved_remedies = save_remedies(db=db, user_id=user.id, remedies_data=extracted)
 
@@ -619,6 +637,8 @@ def generate_astrologer_chat(
         "output_language": output_language,
         "chart_loaded_from_cache": from_cache,
         "history_messages_loaded": history_count_loaded,
+        "remaining_credits": billing["free_credits"],
+        "plan_name": billing["plan_name"],
         "saved_remedies": [
             {
                 "id": r.id,
@@ -709,6 +729,8 @@ def run_voice_chat(
         "model": chat_result["model"],
         "chart_loaded_from_cache": chat_result["chart_loaded_from_cache"],
         "history_messages_loaded": chat_result["history_messages_loaded"],
+        "remaining_credits": chat_result["remaining_credits"],
+        "plan_name": chat_result["plan_name"],
         "saved_remedies": chat_result["saved_remedies"],
         "astrological_summary": chat_result["astrological_summary"],
         "audio_base64": chat_result.get("audio_base64"),
